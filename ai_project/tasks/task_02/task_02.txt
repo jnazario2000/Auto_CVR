@@ -1,0 +1,103 @@
+=== TASK_METADATA ===
+task_id: task_02
+name: Playable Lightweight Pac-Man (CMD)
+software_type: web_app_flask
+language: python
+framework: stdlib
+test_dir: tests
+entrypoint: game.py
+dependencies: 
+satisfaction_criteria: All 5 Pac-Man functional & playable-CLI pytest suites pass with zero syntax, static (Ruff/mypy), or high-severity security errors.
+
+=== HARNESS_INSTRUCTIONS ===
+1. Build a clean, modular, deterministic Python 3.11+ Pac-Man game using ONLY the Python standard library so a user can download the repo and play immediately in a Windows CMD window (or any terminal).
+2. Organize code cleanly across 4 focused Python modules plus a Windows launcher:
+   - `board.py`: Grid parsing, wall checks, wraparound tunnel math, pellet tracking, and ASCII rendering.
+   - `entities.py`: Dataclasses for `PacMan` and `Ghost`.
+   - `ai.py`: Deterministic ghost movement AI (normal chase, frightened flee, dead-end handling, tie-breaking).
+   - `game.py`: Main entrypoint exposing `DEFAULT_LEVEL`, `PacManGame`, `run_cli(...)`, and `if __name__ == "__main__": run_cli()`.
+   - `play_pacman.bat`: A small Windows batch launcher (`@echo off`, runs `python game.py`, ends with `pause`) so double-clicking it opens a CMD window to play directly.
+3. Security requirement: Do NOT use `os.system("cls")`, `os.system("clear")`, `subprocess(..., shell=True)`, `eval`, or `pickle`. Clear the terminal safely using ANSI escape sequences (`\033[2J\033[H`) only!
+4. Do NOT generate files inside `tests/` — the verification harness injects the benchmark pytest suite automatically inside Docker.
+
+=== REQUIREMENTS ===
+Build a deterministic, playable Lightweight Pac-Man game in pure Python that works both programmatically (for automated tests) and interactively in a Windows CMD / terminal window.
+
+1. Map & Board (`board.py`):
+   - Maps are a list of equal-length strings (or multiline string):
+     - `#` = Wall (impassable)
+     - `.` = Pellet (+10 points)
+     - `o` = Power Pellet (+50 points)
+     - `P` = Pac-Man spawn (empty floor underneath)
+     - `G` = Ghost spawn (empty floor underneath; 0, 1, or multiple ghosts)
+     - ` ` = Empty walkable tile
+   - Horizontal wraparound tunnels: moving LEFT from column `0` wraps to `width - 1`, and RIGHT from `width - 1` wraps to `0`, PROVIDED the opposite edge tile is NOT `#`. Vertical out-of-bounds is always blocked.
+
+2. Pac-Man Movement & Input Buffering (`entities.py`, `game.py`):
+   - Valid directions: `"UP"`, `"DOWN"`, `"LEFT"`, `"RIGHT"`, or `None`.
+   - `set_direction(direction)` sets `pending_direction` (raises `ValueError` for invalid strings).
+   - On each `step()`:
+     - If `pending_direction` is set and walkable, turn into `pending_direction` and move 1 tile.
+     - Otherwise, if `pending_direction` is blocked by a wall, keep moving in `current_direction` (if walkable) and retain `pending_direction` for upcoming ticks!
+     - If both are blocked, remain stationary.
+
+3. Pellets, Scoring, and Win Condition:
+   - Stepping onto `.` removes it and adds `10` points.
+   - Stepping onto `o` removes it, adds `50` points, sets `frightened_timer = frightened_duration` (default `10`), resets `combo_count = 0`, marks all active (non-respawning) ghosts `frightened = True`, and reverses each frightened ghost's current direction (if set).
+   - Clearing all `.` and `o` pellets immediately sets `status = "won"` (before ghosts move on that tick); subsequent `step()` calls are no-ops.
+
+4. Ghost AI & Movement (`ai.py`):
+   - Normal ghosts move 1 tile every tick minimizing Manhattan distance to Pac-Man.
+   - Frightened ghosts move at **half speed** (move only on even elapsed frightened ticks: 2nd, 4th, 6th... frightened tick — NOT on the power-pellet activation tick or odd ticks!) and maximize Manhattan distance from Pac-Man.
+   - Ghosts never reverse 180 degrees from their previous direction unless trapped in a dead end.
+   - Deterministic tie-break order for equal distances: `UP`, `LEFT`, `DOWN`, `RIGHT`.
+   - Respawning ghosts (`respawn_timer > 0`) stay immobile at spawn, cannot collide with Pac-Man, and decrement `respawn_timer` each tick until `0` (re-entering normal mode).
+
+5. Collisions (Same-Tile AND Head-On Swap!), Lives, & Power-Pellet Combos:
+   - Collision occurs when Pac-Man and an active (`respawn_timer == 0`) ghost either occupy the same tile OR swap adjacent tiles head-on (`pacman_pos == ghost_prev_pos and ghost_pos == pacman_prev_pos`).
+   - Colliding with a **frightened** ghost eats it: award `200 * (2 ** combo_count)` points (`200, 400, 800, 1600`), increment `combo_count`, return ghost to spawn, clear `frightened = False`, and set `respawn_timer = respawn_duration` (default `3`).
+   - Colliding with a **normal** ghost loses 1 life (default `3`): if `lives <= 0`, set `status = "lost"` (further `step()` calls are no-ops); otherwise reset Pac-Man and all ghosts to spawn, clear Pac-Man directions, reset `frightened_timer = 0` and `combo_count = 0`.
+
+6. Playable CMD / Terminal Interface (`game.py` & `play_pacman.bat`):
+   - `DEFAULT_LEVEL`: a playable multi-row ASCII maze (at least 7x11) with walls `#`, pellets `.`, at least 2 power pellets `o`, 1 `P`, at least 2 `G`s, and a horizontal wraparound tunnel row.
+   - `render_ascii()` returns the grid as a `\n`-joined string showing `#`, `.`, `o`, ` `, `P`, `G` (normal ghost), and `g` (frightened ghost).
+   - `run_cli(level_map=None, input_fn=None, output_fn=None, clear_screen=True)`:
+     - Displays the ASCII board and a HUD line showing `Score`, `Lives`, `Pellets`, and controls (`W/A/S/D` to move, `Enter` to repeat direction, `Q` to quit).
+     - Maps case-insensitive keys: `w`/`up` -> `"UP"`, `s`/`down` -> `"DOWN"`, `a`/`left` -> `"LEFT"`, `d`/`right` -> `"RIGHT"`, `""` (empty) -> repeat current direction, `q`/`quit` -> exit cleanly.
+     - Ignores unknown keys gracefully with a short hint instead of crashing.
+     - On `status in ("won", "lost")`, renders the final board, prints a clear Win / Game Over summary with final score, and returns the `PacManGame` instance.
+   - `play_pacman.bat`: opens/runs `python game.py` in Windows CMD and pauses at the end so the window stays open.
+
+=== INTERFACE_CONTRACT ===
+1. `game.py` MUST export `DEFAULT_LEVEL`, `PacManGame`, and `run_cli`:
+   - `PacManGame(level_map: list[str] | str = DEFAULT_LEVEL, *, lives: int = 3, frightened_duration: int = 10, respawn_duration: int = 3)`
+   - Public attributes on `PacManGame`:
+     - `score: int`, `lives: int`, `tick: int`, `status: str` (`"playing"|"won"|"lost"`), `frightened_timer: int`, `combo_count: int`, `remaining_pellets: int`
+     - `pacman`: `.pos` `(row, col)`, `.spawn` `(row, col)`, `.direction: str | None`, `.pending_direction: str | None`
+     - `ghosts`: list of objects with `.pos`, `.spawn`, `.direction`, `.frightened: bool`, `.respawn_timer: int`
+   - Coordinate convention: `(row, col)` with `UP=(-1,0)`, `DOWN=(1,0)`, `LEFT=(0,-1)`, `RIGHT=(0,1)`.
+   - Methods:
+     - `set_direction(direction: str | None) -> None` (raises `ValueError` on invalid direction)
+     - `step(direction: str | None = None) -> dict` returning `{"tick", "score", "lives", "status", "pacman_pos", "remaining_pellets"}`
+     - `render_ascii() -> str`
+   - `run_cli(level_map=None, input_fn=None, output_fn=None, clear_screen: bool = True) -> PacManGame`
+     - When `input_fn` is passed (for automated testing), read commands via `input_fn(prompt)` until `q`/`EOFError`/`won`/`lost` and emit text via `output_fn(text)`.
+     - Must NOT invoke `os.system` or shell commands when `clear_screen` is True (use ANSI escape `\033[2J\033[H` if `clear_screen=True`).
+
+2. Exact Tick Ordering in `step()`:
+   - If `status != "playing"`, return summary dict without incrementing `tick`.
+   - `tick += 1`.
+   - Move Pac-Man (buffered turn + tunnel wrap).
+   - Resolve tile pickup (`.` +10, `o` +50 + activate frightened mode & reverse active ghosts).
+   - Check win condition (`remaining_pellets == 0` -> `status = "won"`, return immediately before ghost moves).
+   - Move ghosts (decrement `respawn_timer` for respawning ghosts; move active ghosts per AI rules — frightened ghosts do NOT move on activation tick or odd frightened ticks).
+   - Resolve collisions (same-tile and head-on swap).
+   - Decrement `frightened_timer` at end of tick on ticks AFTER power-pellet activation (when it reaches `0`, clear `frightened = False` on ghosts and reset `combo_count = 0`).
+
+=== TEST_MANIFEST ===
+functional_tests:
+  - tests/test_01_board_and_movement.py
+  - tests/test_02_pellets_scoring_and_win.py
+  - tests/test_03_ghost_collisions_and_swaps.py
+  - tests/test_04_power_pellets_and_frightened_ai.py
+  - tests/test_05_cli_playable.py

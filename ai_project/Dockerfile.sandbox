@@ -1,0 +1,22 @@
+# Isolated execution sandbox image for running generated software,
+# syntax checks, static analysis (Ruff + mypy), pytest + coverage, and Bandit.
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements-sandbox.txt /tmp/requirements-sandbox.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-sandbox.txt
+
+# Non-root user for executing untrusted generated code
+RUN useradd -m -u 1000 sandboxuser && mkdir -p /app /artifacts && chown -R sandboxuser:sandboxuser /app /artifacts
+
+WORKDIR /app
+USER sandboxuser
+
+CMD ["python", "--version"]

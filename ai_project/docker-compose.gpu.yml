@@ -1,0 +1,11 @@
+# Optional GPU override for NVIDIA GPUs (use with:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d ollama)
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AutoCode Verifier Studio — Guided Code Generation & Verification</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">AV</div>
+      <div>
+        <h1>AutoCode Verifier Studio</h1>
+        <p class="subtitle">Guided software builder with deterministic verification, 3rd-LLM spec enhancement &amp; live GitHub snapshots</p>
+      </div>
+    </div>
+    <div class="health-bar" id="healthBar">
+      <span class="pill pill-muted" id="healthDocker">Docker: checking...</span>
+      <span class="pill pill-muted" id="healthOllama">Local LLM: checking...</span>
+      <span class="pill pill-muted" id="healthGithub">GitHub: checking...</span>
+    </div>
+  </header>
+
+  <nav class="step-nav">
+    <button class="step-tab active" data-tab="build">
+      <span class="step-num">1</span>
+      <span>
+        <strong>Describe Software</strong>
+        <small>Build task.txt &amp; pick software type</small>
+      </span>
+    </button>
+    <button class="step-tab" data-tab="tests">
+      <span class="step-num">2</span>
+      <span>
+        <strong>Tests &amp; 3rd LLM Enhancer</strong>
+        <small>Add pytest files or flesh out specs</small>
+      </span>
+    </button>
+    <button class="step-tab" data-tab="run">
+      <span class="step-num">3</span>
+      <span>
+        <strong>Run &amp; Live GitHub Progress</strong>
+        <small>Step-by-step review or auto-continue</small>
+      </span>
+    </button>
+  </nav>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <main class="container">
+    <!-- =================================================================== -->
+    <!-- TAB 1: DESCRIBE SOFTWARE & BUILD TASK.TXT                           -->
+    <!-- =================================================================== -->
+    <section id="tab-build" class="tab-panel active">
+      <div class="panel-header">
+        <div>
+          <h2>Step 1: What kind of software do you want to build?</h2>
+          <p class="hint">Pick a software preset to auto-fill sensible beginner settings, or load an existing task (like <code>task_01</code> EduCollab) to inspect and test.</p>
+        </div>
+        <div class="load-task-bar">
+          <label for="existingTaskSelect">Load saved task:</label>
+          <select id="existingTaskSelect">
+            <option value="">-- New Task --</option>
+          </select>
+          <button class="btn btn-secondary" id="btnLoadTask" type="button">Load</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Choose Software Type</h3>
+        <div id="templateGrid" class="template-grid"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Project Basics &amp; Requirements</h3>
+          <div class="form-row">
+            <div class="field">
+              <label for="taskId">Task Folder ID <span class="req">*</span></label>
+              <input id="taskId" type="text" placeholder="e.g. task_02_notes_app" value="task_02_my_app" />
+              <small>Saved under <code>tasks/&lt;task_id&gt;/&lt;task_id&gt;.txt</code></small>
+            </div>
+            <div class="field">
+              <label for="taskName">Software Name <span class="req">*</span></label>
+              <input id="taskName" type="text" placeholder="e.g. Personal Notes Web App" />
+              <small>Friendly title shown in reports and logs</small>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="taskRequirements">Requirements &amp; Use Cases (Plain English works great!) <span class="req">*</span></label>
+            <textarea id="taskRequirements" rows="11" placeholder="Explain what your software should do, what features users need, and any data it should store..."></textarea>
+            <small>Not sure if your requirements are detailed enough? You can have a 3rd unrelated LLM flesh them out in Step 2.</small>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Environment &amp; Technical Settings</h3>
+          <div class="form-row">
+            <div class="field">
+              <label for="taskLanguage">Language</label>
+              <input id="taskLanguage" type="text" value="python" />
+            </div>
+            <div class="field">
+              <label for="taskFramework">Framework</label>
+              <input id="taskFramework" type="text" placeholder="e.g. flask, argparse, stdlib" />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="field">
+              <label for="taskEntrypoint">Main Entrypoint File</label>
+              <input id="taskEntrypoint" type="text" value="app.py" />
+              <small>File verified first by syntax &amp; import checks</small>
+            </div>
+            <div class="field">
+              <label for="taskDependencies">Libraries / Dependencies</label>
+              <input id="taskDependencies" type="text" placeholder="e.g. Flask==3.0.3, Werkzeug>=3.0.0" />
+              <small>Comma-separated Python packages</small>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="taskCriteria">Satisfaction Criteria (When is the software "done"?)</label>
+            <input id="taskCriteria" type="text" placeholder="All functional pytest tests pass with zero critical issues." />
+          </div>
+
+          <details class="advanced-box">
+            <summary>Optional / Advanced: Interface Contract &amp; Harness Instructions</summary>
+            <div class="field">
+              <label for="taskInterfaceContract">Interface Contract (exact routes, functions, DB tables, JSON keys)</label>
+              <textarea id="taskInterfaceContract" rows="6" placeholder="Optional: specify exact function signatures, HTTP routes, or DB schema that tests expect. The 3rd LLM can draft this for you in Step 2."></textarea>
+            </div>
+            <div class="field">
+              <label for="taskHarnessInstructions">Harness Instructions</label>
+              <textarea id="taskHarnessInstructions" rows="4"></textarea>
+            </div>
+          </details>
+
+          <details class="advanced-box">
+            <summary>Preview Generated <code>task.txt</code></summary>
+            <pre id="taskTxtPreview" class="code-preview"></pre>
+          </details>
+        </div>
+      </div>
+
+      <div class="action-bar">
+        <button class="btn btn-secondary" id="btnPreviewTaskTxt" type="button">Refresh task.txt Preview</button>
+        <div class="spacer"></div>
+        <button class="btn btn-secondary" id="btnSaveTaskOnly" type="button">Save task.txt</button>
+        <button class="btn btn-primary" id="btnToTests" type="button">Save &amp; Go to Step 2: Tests &amp; 3rd LLM &rarr;</button>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 2: ADD TESTS & 3RD UNRELATED LLM ENHANCER                       -->
+    <!-- =================================================================== -->
+    <section id="tab-tests" class="tab-panel">
+      <div class="panel-header">
+        <div>
+          <h2>Step 2: Add Tests &amp; Optionally Flesh Out with a 3rd LLM</h2>
+          <p class="hint">Tests are how the deterministic verification pipeline proves your software works. Write tests below, upload <code>.py</code> files, or let an independent 3rd LLM strengthen both your requirements and tests.</p>
+        </div>
+        <div class="current-task-badge">
+          Active Task: <strong id="testsActiveTaskLabel">task_02_my_app</strong>
+        </div>
+      </div>
+
+      <div class="grid-tests">
+        <!-- Test Editor & Upload -->
+        <div class="card">
+          <div class="card-head-row">
+            <h3>Pytest Test Files</h3>
+            <div class="btn-group">
+              <button class="btn btn-sm btn-secondary" id="btnAddStarterTest" type="button">+ New Test File</button>
+              <label class="btn btn-sm btn-secondary upload-label">
+                Upload .py Files
+                <input id="testFileUploadInput" type="file" accept=".py" multiple hidden />
+              </label>
+            </div>
+          </div>
+
+          <div class="test-workspace">
+            <div class="test-file-list" id="testFileList">
+              <div class="empty-state">No test files yet. Add one or let the 3rd LLM draft tests!</div>
+            </div>
+            <div class="test-editor-pane">
+              <div class="form-row compact">
+                <div class="field">
+                  <label for="activeTestPath">Test File Path</label>
+                  <input id="activeTestPath" type="text" placeholder="tests/test_basic.py" />
+                </div>
+                <div class="field-actions">
+                  <button class="btn btn-sm btn-primary" id="btnSaveActiveTest" type="button">Update File</button>
+                  <button class="btn btn-sm btn-danger" id="btnDeleteActiveTest" type="button">Delete</button>
+                </div>
+              </div>
+              <textarea id="activeTestContent" class="code-textarea" rows="16" placeholder="Write pytest test functions here..."></textarea>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3rd Unrelated LLM Spec & Test Enhancer -->
+        <div class="card enhancer-card">
+          <div class="enhancer-badge">Optional Assistant &bull; 3rd Unrelated LLM</div>
+          <h3>Flesh Out Requirements &amp; Tests</h3>
+          <p class="hint">
+            Uses a separate, independent LLM (configured under <code>llm.spec_enhancer</code> or customized below) to fill in edge cases, clarify the interface contract, and write stronger pytest suites. You review every change before applying.
+          </p>
+
+          <div class="form-row">
+            <div class="field">
+              <label for="enhancerProvider">3rd LLM Provider</label>
+              <select id="enhancerProvider">
+                <option value="ollama">Local Ollama (Docker)</option>
+                <option value="openai_compatible">Local OpenAI-Compatible</option>
+                <option value="openai">OpenAI API</option>
+                <option value="anthropic">Anthropic Claude API</option>
+                <option value="google">Google Gemini API</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="enhancerModel">3rd LLM Model Name</label>
+              <input id="enhancerModel" type="text" placeholder="e.g. qwen2.5-coder:3b or gpt-4o" />
+            </div>
+          </div>
+
+          <div class="checkbox-stack">
+            <label class="checkbox-row">
+              <input type="checkbox" id="chkEnhanceReqs" checked />
+              <span>Flesh out requirements &amp; interface contract (edge cases, error rules, exact APIs)</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="chkEnhanceTests" checked />
+              <span>Generate / strengthen pytest test files</span>
+            </label>
+          </div>
+
+          <button class="btn btn-accent btn-full" id="btnRunEnhancer" type="button">
+            Flesh Out Requirements &amp; Tests with 3rd LLM
+          </button>
+
+          <div id="enhancerStatus" class="status-inline hidden"></div>
+
+          <div id="enhancerProposal" class="proposal-box hidden">
+            <h4>3rd LLM Proposal Ready for Review</h4>
+            <div class="proposal-meta" id="enhancerMeta"></div>
+            <div class="proposal-section">
+              <strong>What was improved:</strong>
+              <ul id="enhancerNotesList"></ul>
+            </div>
+            <details open class="proposal-section">
+              <summary>Proposed Requirements &amp; Interface Contract</summary>
+              <pre id="enhancerReqPreview" class="code-preview small"></pre>
+            </details>
+            <details class="proposal-section">
+              <summary>Proposed Test Files (<span id="enhancerTestCount">0</span>)</summary>
+              <pre id="enhancerTestsPreview" class="code-preview small"></pre>
+            </details>
+            <div class="btn-group">
+              <button class="btn btn-primary" id="btnAcceptProposal" type="button">Accept &amp; Apply to Task</button>
+              <button class="btn btn-secondary" id="btnDiscardProposal" type="button">Discard</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="action-bar">
+        <button class="btn btn-secondary" id="btnBackToBuild" type="button">&larr; Back to Step 1</button>
+        <div class="spacer"></div>
+        <button class="btn btn-secondary" id="btnSaveTaskAndTests" type="button">Save Task &amp; Tests</button>
+        <button class="btn btn-primary" id="btnToRun" type="button">Save &amp; Go to Step 3: Run Loop &rarr;</button>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 3: RUN LOOP, LIVE PROGRESS, PAUSE/AUTO & GITHUB LINKS           -->
+    <!-- =================================================================== -->
+    <section id="tab-run" class="tab-panel">
+      <div class="panel-header">
+        <div>
+          <h2>Step 3: Run Generation Loop &amp; Inspect Every Iteration</h2>
+          <p class="hint">Watch each iteration live, open the newest version directly on GitHub after every iteration, and choose whether to pause for review before prompting the code agent again or run continuously.</p>
+        </div>
+      </div>
+
+      <div class="grid-run">
+        <!-- Left column: Controls + Recent Runs -->
+        <div class="run-sidebar">
+          <div class="card">
+            <h3>Run Settings</h3>
+            <div class="field">
+              <label for="runTaskSelect">Task to Build &amp; Verify</label>
+              <select id="runTaskSelect"></select>
+            </div>
+            <div class="field">
+              <label for="runConditionSelect">Verification Mode</label>
+              <select id="runConditionSelect">
+                <option value="structured_report">With Verification Pipeline (Full Proposed System)</option>
+                <option value="baseline_raw">Without Verification Pipeline (Raw Baseline)</option>
+                <option value="structured_no_graph">With Verification Pipeline (No Graph Ablation)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label for="runBudget">Max Iterations</label>
+                <input id="runBudget" type="number" min="1" max="20" value="5" />
+              </div>
+              <div class="field">
+                <label for="runSeed">Random Seed</label>
+                <input id="runSeed" type="number" value="42" />
+              </div>
+            </div>
+
+            <div class="toggle-card">
+              <label class="switch-row">
+                <input type="checkbox" id="chkPauseBetween" checked />
+                <span>
+                  <strong>Pause after each iteration for review</strong>
+                  <small>Lets you inspect the newest GitHub version &amp; report just before the code agent is prompted again. Uncheck to run continuously without pausing.</small>
+                </span>
+              </label>
+            </div>
+
+            <label class="checkbox-row compact-top">
+              <input type="checkbox" id="chkPushGithub" checked />
+              <span>Commit &amp; push every iteration + report to GitHub</span>
+            </label>
+
+            <label class="checkbox-row compact-top">
+              <input type="checkbox" id="chkIgnoreStaticWarnings" checked />
+              <span>Ignore Ruff/mypy warnings (save tokens &amp; focus on real errors)</span>
+            </label>
+
+            <button class="btn btn-primary btn-full" id="btnStartRun" type="button">
+              Start Code Generation Loop
+            </button>
+          </div>
+
+          <div class="card">
+            <div class="card-head-row">
+              <h3>Recent Runs</h3>
+              <button class="btn btn-sm btn-secondary" id="btnRefreshRuns" type="button">Refresh</button>
+            </div>
+            <div id="recentRunsList" class="runs-list">
+              <div class="empty-state">No runs yet.</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right column: Live Phase Tracker, Pause Banner & Iteration Cards -->
+        <div class="run-main">
+          <div id="runEmptyState" class="card empty-hero">
+            <h3>Ready to generate and verify software</h3>
+            <p>Choose a task on the left (such as <code>task_01</code> EduCollab or your newly created task) and click <strong>Start Code Generation Loop</strong>. Every iteration will appear here with test results, fault localization, and direct GitHub links.</p>
+          </div>
+
+          <div id="activeRunView" class="hidden">
+            <!-- Live Status Card -->
+            <div class="card status-card">
+              <div class="run-title-row">
+                <div>
+                  <span class="pill" id="runStatusPill">STARTING</span>
+                  <h3 id="runHeaderTitle">Run</h3>
+                  <div class="run-meta-line" id="runMetaLine"></div>
+                </div>
+                <div class="live-controls">
+                  <label class="live-toggle" title="You can toggle pause mode even while a run is active">
+                    <input type="checkbox" id="livePauseToggle" />
+                    <span>Pause between iterations</span>
+                  </label>
+                  <button class="btn btn-sm btn-secondary" id="btnViewWorkspaceFiles" type="button">Inspect Local Files</button>
+                  <button class="btn btn-sm btn-danger hidden" id="btnStopRun" type="button">Stop Run</button>
+                </div>
+              </div>
+
+              <div class="phase-track" id="phaseTrack">
+                <div class="phase-step" data-phase="generating_code">1. Code Agent</div>
+                <div class="phase-step" data-phase="verifying">2. Docker Verifier</div>
+                <div class="phase-step" data-phase="building_graph">3. Knowledge Graph</div>
+                <div class="phase-step" data-phase="committing_git">4. GitHub Push</div>
+                <div class="phase-step" data-phase="refining_prompt">5. Refine / Review</div>
+              </div>
+
+              <div class="phase-message" id="phaseMessage">Initializing...</div>
+              <pre id="runErrorBox" class="error-box hidden"></pre>
+            </div>
+
+            <!-- Interactive Pause-For-Review Banner -->
+            <div id="pauseBanner" class="pause-banner hidden">
+              <div class="pause-banner-text">
+                <h4>Paused Before Next Iteration — Review Newest Version</h4>
+                <p id="pauseBannerMsg">Iteration complete. Inspect the latest software snapshot on GitHub before prompting the code agent again.</p>
+                <div class="github-link-row" id="pauseGithubLinks"></div>
+              </div>
+              <div class="pause-banner-actions">
+                <button class="btn btn-primary" id="btnContinueOne" type="button">Continue to Next Iteration &rarr;</button>
+                <button class="btn btn-accent" id="btnContinueAuto" type="button">Continue Automatically (No More Pauses)</button>
+                <button class="btn btn-danger" id="btnPauseStop" type="button">Stop Here</button>
+              </div>
+            </div>
+
+            <!-- Iteration Cards List -->
+            <div id="iterationsContainer" class="iterations-stack"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal for viewing generated workspace files -->
+  <div id="filesModal" class="modal hidden">
+    <div class="modal-backdrop" id="filesModalBackdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>Generated Workspace Files</h3>
+        <button class="btn btn-sm btn-secondary" id="btnCloseFilesModal" type="button">Close</button>
+      </div>
+      <div class="modal-body files-modal-grid">
+        <div id="modalFileList" class="test-file-list"></div>
+        <pre id="modalFileContent" class="code-preview modal-code"></pre>
+      </div>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

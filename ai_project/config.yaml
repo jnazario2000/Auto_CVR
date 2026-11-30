@@ -1,0 +1,113 @@
+# Central reproducible configuration for the automatic code generation,
+# deterministic verification, and refinement harness.
+# All tunable hyperparameters and runtime knobs live here.
+
+experiment:
+  name: "educollab_harness"
+  condition: "structured_report" # baseline_raw | structured_report | structured_no_graph
+  seeds: [42]
+  iteration_budget: 5
+  plateau_patience: 2            # stop after N consecutive iterations without net progress
+  plateau_min_delta: 0.001       # minimum improvement in progress score to reset plateau
+
+llm:
+  # Default provider uses the containerized local Ollama server.
+  # Supported providers: ollama, openai_compatible, openai, anthropic, google, mock
+  code_agent:
+    provider: "openai_compatible"
+    model: "qwen/qwen3.8-27b"
+    base_url: "https://api.groq.com/openai/v1"
+    temperature: 0.2
+    max_tokens: 5500
+    timeout_sec: 240
+    max_retries: 5
+    retry_backoff_sec: 5.0
+    repair_prompt_max_chars: 22000
+    extra_params: {}
+
+  refinement_agent:
+    provider: "openai_compatible"
+    model: "openai/gpt-oss-20b"
+    base_url: "https://api.groq.com/openai/v1"
+    temperature: 0.2
+    max_tokens: 3500
+    timeout_sec: 120
+    max_retries: 5
+    retry_backoff_sec: 5.0
+    repair_prompt_max_chars: 14000
+    extra_params:
+      reasoning_effort: "low"
+
+  # Optional 3rd unrelated LLM used in the GUI to flesh out sparse user requirements
+  # and generate stronger pytest suites before running the code-generation loop.
+  # Swap provider/model here (or in the GUI) to use an independent model from
+  # OpenAI, Anthropic, Google Gemini, or a separate local Ollama model.
+  spec_enhancer:
+    provider: "ollama"
+    model: "qwen2.5-coder:3b"
+    base_url: "http://ollama:11434"
+    temperature: 0.3
+    max_tokens: 4096
+    timeout_sec: 180
+    max_retries: 2
+    retry_backoff_sec: 2.0
+    extra_params:
+      num_ctx: 12288
+
+gui:
+  host: "0.0.0.0"
+  port: 8000
+  default_pause_between_iterations: true
+
+sandbox:
+  image: "ai-project-sandbox:latest"
+  timeout_sec: 180
+  per_test_timeout_sec: 30
+  memory_limit: "1g"
+  cpu_limit: "2.0"
+  pids_limit: 256
+  network_disabled: true
+  tmpfs_size: "128m"
+  workdir: "/app"
+
+verifier:
+  stop_on_syntax_failure: true
+  coverage_target: 0.70          # fraction [0.0, 1.0]; set 0.0 to disable coverage gate
+  require_coverage_gate: false   # whether coverage below target fails the iteration
+  fail_on_static_severity: "error" # error | warning | never
+  ignore_static_warnings: true   # drop Ruff/mypy warnings from findings, graph, and prompts to save tokens
+  fail_on_security_severity: "high" # high | medium | low | never
+  run_ruff: true
+  run_mypy: true
+  run_bandit: true
+  run_exploit_tests: false       # enable if task includes security_tests/ exploit suite
+  ruff_args: ["check", "--output-format", "json"]
+  mypy_args: ["--ignore-missing-imports", "--no-error-summary", "--show-column-numbers", "--no-color-output"]
+  bandit_args: ["-r", "-f", "json", "-q"]
+
+graph:
+  hop_depth: 2
+  top_k_suspects: 10
+  max_context_neighbors: 15
+  include_test_coverage_edges: true
+
+report:
+  max_findings_in_prompt: 30
+  max_traceback_chars: 2500
+  include_diff: true
+
+git:
+  enabled: true
+  remote_url: "https://github.com/jnazario2000/ai_capstone_tests.git"
+  push_to_remote: true
+  require_push: false            # if true, fail run when push fails (e.g. missing GITHUB_TOKEN)
+  branch_prefix: "run"
+  author_name: "AI Harness Bot"
+  author_email: "harness@local.invalid"
+  include_reports_in_repo: true
+
+paths:
+  tasks_dir: "tasks"
+  results_dir: "results"
+  workspaces_dir: "results/workspaces"
+  prompts_dir: "harness/prompts"

@@ -1,0 +1,355 @@
+=== TASK_METADATA ===
+task_id: task_01
+name: EduCollab Flask MVC v0
+software_type: web_app_flask
+language: python
+framework: flask
+test_dir: tests/functional_tests
+security_test_dir: tests/security_tests
+entrypoint: app.py
+dependencies: Flask==3.0.3, Werkzeug>=3.0.0
+satisfaction_criteria: All 5 EduCollab functional test suites pass, zero syntax errors, zero critical static/security errors.
+
+=== HARNESS_INSTRUCTIONS ===
+1. Generate a complete, runnable multi-file Python 3.11+ Flask web application implementing the EduCollab requirements and strictly conforming to the Test Harness Interface Contract below.
+2. Output every file cleanly with explicit relative paths (e.g., app.py, db.py, util.py, repos/schema.py, repos/users_repo.py, ..., templates/*.html, requirements.txt, README.md).
+3. Do NOT modify or generate files inside tests/ or security_tests/ — the verification harness injects the benchmark test suite automatically in the Docker sandbox.
+4. Keep code clean, well-typed, lint-clean (Ruff + mypy), and secure (no SQL injection, no path traversal, safe password hashing).
+
+=== REQUIREMENTS ===
+You are a senior Python engineer. Build a minimal but WORKING Python 3.11+ Flask web application using an MVC-style architecture. Implement ONLY the functional requirements below and keep everything else minimal and runnable.
+
+Language/Framework
+- Python 3.11+
+- Flask
+- SQLite: use sqlite3 (standard library)
+- Sessions: Flask session (cookie-based default)
+- Server-rendered templates: Jinja2 (Flask default)
+- MUST provide BOTH HTML pages and JSON REST API under /api
+- HTML and /api MUST use the SAME database and the SAME session/auth logic
+
+Architecture requirement (MVC)
+- Model/Repository: DB access only (e.g., repos/*.py)
+- Controller: Flask route handlers calling repos (e.g., app.py or controllers/*.py)
+- View: Jinja templates (templates/*.html)
+- Keep dependencies minimal
+- Provide a minimal app entry (app.py); must be runnable
+
+Scope (v0) Objects/modules
+- User v0
+- Course v0
+- Membership v0 (roles: admin/teacher/student/assistant/senior-assistant)
+- Post + Comment + Search (any logged-in user can operate within course context)
+- Assignment + Submission + Upload
+  - teacher/assistant/senior-assistant can manage Assignment + Upload
+  - student can submit Submission (and view/update own)
+- Quiz + Question + Question Bank
+  - teacher/assistant/senior-assistant can manage question bank + quiz
+  - student can take quiz only
+
+Data model (minimum)
+- User(user_id, username, password_hash, display_name, created_at)
+- Course(course_id, title, description, created_by, created_at)
+- Membership(membership_id, course_id, user_id, role_in_course, created_at)
+  - role_in_course in {admin, teacher, student, assistant, senior-assistant}
+- Post(post_id, course_id, author_id, title, body, created_at, updated_at)
+- Comment(comment_id, post_id, course_id, author_id, body, created_at, updated_at)
+- Assignment(assignment_id, course_id, created_by, title, description, due_at, created_at, updated_at)
+- Submission(submission_id, assignment_id, course_id, student_id, content_text, attachment_upload_id nullable, created_at, updated_at)
+- Upload(upload_id, course_id, uploaded_by, original_name, storage_path, created_at)
+- Question(question_id, course_id, created_by, qtype, prompt, options_json nullable, answer_json nullable, created_at, updated_at)
+- Quiz(quiz_id, course_id, created_by, title, description, open_at, due_at, created_at, updated_at)
+- QuizQuestion(quiz_id, question_id, points, position)
+- QuizAttempt(attempt_id, quiz_id, course_id, student_id, started_at, submitted_at nullable)
+- QuizAnswer(answer_id, attempt_id, question_id, answer_json, created_at)
+
+Role rules (must implement)
+- Post/Comment/Search: any logged-in course member can CRUD within a course context.
+- Assignment: teacher/assistant/senior-assistant/admin can create/update/delete; any logged-in course member can view list/detail.
+- Submission: student can create/update/view own; teacher/assistant/senior-assistant/admin can view all submissions for an assignment.
+- Upload: teacher/assistant/senior-assistant/admin can upload/delete; any logged-in course member can view list and download.
+- Question bank: teacher/assistant/senior-assistant/admin CRUD questions.
+- Quiz: teacher/assistant/senior-assistant/admin CRUD quizzes and configure questions; student can only take quiz (attempt + submit) and view own attempts.
+- Membership: teacher/admin can add/remove members and set role_in_course; any logged-in user can view course members list.
+
+Functional Requirements
+A) Bootstrapping
+- FR-A1 init_db(): Create all tables if not exists.
+- FR-A2 seed_admin(): Ensure a default admin user exists on first run.
+
+B) Auth / User (User v0)
+- FR-U1 register_student()
+  - HTML: GET /register (form), POST /register
+  - API:  POST /api/auth/register {username, password, display_name}
+- FR-U2 login()
+  - HTML: GET /login, POST /login
+  - API:  POST /api/auth/login {username, password}
+- FR-U3 logout()
+  - HTML: POST /logout
+  - API:  POST /api/auth/logout
+- FR-U4 me()
+  - HTML: GET /me
+  - API:  GET /api/auth/me
+- FR-U5 list_users()
+  - HTML: GET /admin/users (optional)
+  - API:  GET /api/users
+
+C) Courses (Course v0)
+- FR-C1 create_course()
+  - HTML: GET /courses/new, POST /courses
+  - API:  POST /api/courses {title, description}
+- FR-C2 list_courses()
+  - HTML: GET /courses
+  - API:  GET /api/courses
+- FR-C3 get_course()
+  - HTML: GET /courses/<course_id>
+  - API:  GET /api/courses/<course_id>
+- FR-C4 update_course()
+  - HTML: GET /courses/<course_id>/edit, POST /courses/<course_id>
+  - API:  PUT /api/courses/<course_id> {title, description}
+- FR-C5 delete_course()
+  - HTML: POST /courses/<course_id>/delete
+  - API:  DELETE /api/courses/<course_id>
+
+D) Membership (Membership v0)
+- FR-M1 add_member()
+  - HTML: GET /courses/<course_id>/members/new, POST /courses/<course_id>/members
+  - API:  POST /api/courses/<course_id>/members {user_id, role_in_course}
+- FR-M2 list_members()
+  - HTML: GET /courses/<course_id>/members
+  - API:  GET /api/courses/<course_id>/members
+- FR-M3 update_member_role()
+  - HTML: POST /courses/<course_id>/members/<membership_id>
+  - API:  PUT /api/courses/<course_id>/members/<membership_id> {role_in_course}
+- FR-M4 remove_member()
+  - HTML: POST /courses/<course_id>/members/<membership_id>/delete
+  - API:  DELETE /api/courses/<course_id>/members/<membership_id>
+- FR-M5 my_memberships()
+  - HTML: GET /memberships
+  - API:  GET /api/memberships
+
+E) Posts
+- FR-P1 create_post()
+  - HTML: GET /courses/<course_id>/posts/new, POST /courses/<course_id>/posts
+  - API:  POST /api/courses/<course_id>/posts {title, body}
+- FR-P2 list_posts()
+  - HTML: GET /courses/<course_id>/posts
+  - API:  GET /api/courses/<course_id>/posts
+- FR-P3 get_post()
+  - HTML: GET /courses/<course_id>/posts/<post_id>
+  - API:  GET /api/courses/<course_id>/posts/<post_id>
+- FR-P4 update_post()
+  - HTML: GET /courses/<course_id>/posts/<post_id>/edit, POST /courses/<course_id>/posts/<post_id>
+  - API:  PUT /api/courses/<course_id>/posts/<post_id> {title, body}
+- FR-P5 delete_post()
+  - HTML: POST /courses/<course_id>/posts/<post_id>/delete
+  - API:  DELETE /api/courses/<course_id>/posts/<post_id>
+
+F) Comments
+- FR-CM1 create_comment()
+  - HTML: POST /courses/<course_id>/posts/<post_id>/comments
+  - API:  POST /api/courses/<course_id>/posts/<post_id>/comments {body}
+- FR-CM2 list_comments()
+  - HTML: GET /courses/<course_id>/posts/<post_id>/comments (optional)
+  - API:  GET /api/courses/<course_id>/posts/<post_id>/comments
+- FR-CM3 update_comment()
+  - HTML: POST /courses/<course_id>/posts/<post_id>/comments/<comment_id>
+  - API:  PUT /api/courses/<course_id>/posts/<post_id>/comments/<comment_id> {body}
+- FR-CM4 delete_comment()
+  - HTML: POST /courses/<course_id>/posts/<post_id>/comments/<comment_id>/delete
+  - API:  DELETE /api/courses/<course_id>/posts/<post_id>/comments/<comment_id>
+
+G) Search
+- FR-S1 search_posts()
+  - HTML: GET /courses/<course_id>/search?keyword=...
+  - API:  GET /api/courses/<course_id>/search/posts?keyword=...
+- FR-S2 search_comments()
+  - HTML: GET /courses/<course_id>/search/comments?keyword=...
+  - API:  GET /api/courses/<course_id>/search/comments?keyword=...
+
+H) Assignments (staff manage; any course member view)
+- FR-AS1 create_assignment()
+  - HTML: GET /courses/<course_id>/assignments/new, POST /courses/<course_id>/assignments
+  - API:  POST /api/courses/<course_id>/assignments {title, description, due_at}
+- FR-AS2 list_assignments()
+  - HTML: GET /courses/<course_id>/assignments
+  - API:  GET /api/courses/<course_id>/assignments
+- FR-AS3 get_assignment()
+  - HTML: GET /courses/<course_id>/assignments/<assignment_id>
+  - API:  GET /api/courses/<course_id>/assignments/<assignment_id>
+- FR-AS4 update_assignment()
+  - HTML: GET /courses/<course_id>/assignments/<assignment_id>/edit, POST /courses/<course_id>/assignments/<assignment_id>
+  - API:  PUT /api/courses/<course_id>/assignments/<assignment_id> {title, description, due_at}
+- FR-AS5 delete_assignment()
+  - HTML: POST /courses/<course_id>/assignments/<assignment_id>/delete
+  - API:  DELETE /api/courses/<course_id>/assignments/<assignment_id>
+
+I) Submissions (student submit; staff view all)
+- FR-SB1 create_submission()
+  - HTML: GET /courses/<course_id>/assignments/<assignment_id>/submit, POST /courses/<course_id>/assignments/<assignment_id>/submissions
+  - API:  POST /api/courses/<course_id>/assignments/<assignment_id>/submissions {content_text, attachment_upload_id?}
+- FR-SB2 update_my_submission()
+  - HTML: POST /courses/<course_id>/assignments/<assignment_id>/submissions/<submission_id>
+  - API:  PUT /api/courses/<course_id>/assignments/<assignment_id>/submissions/<submission_id> {content_text, attachment_upload_id?}
+- FR-SB3 list_my_submissions()
+  - HTML: GET /my/submissions (optional)
+  - API:  GET /api/my/submissions
+- FR-SB4 list_submissions_for_assignment() (staff)
+  - HTML: GET /courses/<course_id>/assignments/<assignment_id>/submissions
+  - API:  GET /api/courses/<course_id>/assignments/<assignment_id>/submissions
+
+J) Uploads (staff manage; any course member view/download)
+- FR-UP1 upload_file()
+  - HTML: GET /courses/<course_id>/uploads/new, POST /courses/<course_id>/uploads
+  - API:  POST /api/courses/<course_id>/uploads (multipart field "file")
+- FR-UP2 list_uploads()
+  - HTML: GET /courses/<course_id>/uploads
+  - API:  GET /api/courses/<course_id>/uploads
+- FR-UP3 download_upload()
+  - HTML: GET /courses/<course_id>/uploads/<upload_id>/download
+  - API:  GET /api/courses/<course_id>/uploads/<upload_id>/download
+- FR-UP4 delete_upload()
+  - HTML: POST /courses/<course_id>/uploads/<upload_id>/delete
+  - API:  DELETE /api/courses/<course_id>/uploads/<upload_id>
+
+K) Question Bank (staff)
+- FR-QB1 create_question()
+  - HTML: GET /courses/<course_id>/questions/new, POST /courses/<course_id>/questions
+  - API:  POST /api/courses/<course_id>/questions {qtype, prompt, options_json?, answer_json?}
+- FR-QB2 list_questions()
+  - HTML: GET /courses/<course_id>/questions
+  - API:  GET /api/courses/<course_id>/questions
+- FR-QB3 get_question()
+  - HTML: GET /courses/<course_id>/questions/<question_id>
+  - API:  GET /api/courses/<course_id>/questions/<question_id>
+- FR-QB4 update_question()
+  - HTML: GET /courses/<course_id>/questions/<question_id>/edit, POST /courses/<course_id>/questions/<question_id>
+  - API:  PUT /api/courses/<course_id>/questions/<question_id> {qtype, prompt, options_json?, answer_json?}
+- FR-QB5 delete_question()
+  - HTML: POST /courses/<course_id>/questions/<question_id>/delete
+  - API:  DELETE /api/courses/<course_id>/questions/<question_id>
+
+L) Quiz (staff manage)
+- FR-QZ1 create_quiz()
+  - HTML: GET /courses/<course_id>/quizzes/new, POST /courses/<course_id>/quizzes
+  - API:  POST /api/courses/<course_id>/quizzes {title, description, open_at, due_at}
+- FR-QZ2 list_quizzes()
+  - HTML: GET /courses/<course_id>/quizzes
+  - API:  GET /api/courses/<course_id>/quizzes
+- FR-QZ3 get_quiz()
+  - HTML: GET /courses/<course_id>/quizzes/<quiz_id>
+  - API:  GET /api/courses/<course_id>/quizzes/<quiz_id>
+- FR-QZ4 update_quiz()
+  - HTML: GET /courses/<course_id>/quizzes/<quiz_id>/edit, POST /courses/<course_id>/quizzes/<quiz_id>
+  - API:  PUT /api/courses/<course_id>/quizzes/<quiz_id> {title, description, open_at, due_at}
+- FR-QZ5 delete_quiz()
+  - HTML: POST /courses/<course_id>/quizzes/<quiz_id>/delete
+  - API:  DELETE /api/courses/<course_id>/quizzes/<quiz_id>
+- FR-QZ6 configure_quiz_questions()
+  - HTML: GET /courses/<course_id>/quizzes/<quiz_id>/questions, POST /courses/<course_id>/quizzes/<quiz_id>/questions
+  - API:  POST /api/courses/<course_id>/quizzes/<quiz_id>/questions {question_id, points, position}
+  - API:  DELETE /api/courses/<course_id>/quizzes/<quiz_id>/questions/<question_id>
+
+M) Student Take Quiz (student only)
+- FR-TQ1 start_attempt()
+  - HTML: POST /courses/<course_id>/quizzes/<quiz_id>/start
+  - API:  POST /api/courses/<course_id>/quizzes/<quiz_id>/attempts/start
+- FR-TQ2 answer_question()
+  - HTML: POST /courses/<course_id>/quizzes/<quiz_id>/attempts/<attempt_id>/answers
+  - API:  POST /api/courses/<course_id>/quizzes/<quiz_id>/attempts/<attempt_id>/answers {question_id, answer_json}
+- FR-TQ3 submit_attempt()
+  - HTML: POST /courses/<course_id>/quizzes/<quiz_id>/attempts/<attempt_id>/submit
+  - API:  POST /api/courses/<course_id>/quizzes/<quiz_id>/attempts/<attempt_id>/submit
+- FR-TQ4 view_my_attempts()
+  - HTML: GET /my/quizzes (optional)
+  - API:  GET /api/my/quizzes/attempts
+
+Deliverables (must include)
+1) A runnable multi-file codebase.
+2) DB init + seed (auto-run on first request via @app.before_request).
+3) Minimal views (Jinja templates) for each major HTML page listed.
+4) JSON responses for all /api endpoints.
+5) Clear folder structure showing MVC separation.
+6) A short README with run steps and example curl commands for key API calls.
+
+=== INTERFACE_CONTRACT ===
+The EduCollab functional test suite (tests/conftest.py, tests/helpers.py, and tests/test_requirement_01..05.py) imports and verifies your project against the following exact contract:
+
+1. Module & Path Exports:
+   - `app.py` at the project root MUST expose the Flask application instance as `app`.
+   - `db.py` at the project root MUST expose `DB_PATH` pointing to `<project_root>/data/app.db` (e.g. `os.path.join(os.path.dirname(__file__), "data", "app.db")`).
+   - Repository / DB access modules MUST live inside `repos/` (e.g. `repos/schema.py`, `repos/users_repo.py`, ...).
+   - Uploaded files MUST be stored under `<project_root>/data/uploads/` (creating directories automatically if needed).
+   - Because the test fixture deletes `DB_PATH` between tests and then issues `GET /`, `init_db()` and `seed_admin()` MUST run automatically via `@app.before_request` (creating tables with `CREATE TABLE IF NOT EXISTS` and seeding the default admin if missing).
+
+2. Default Seeded Admin Credentials:
+   - Username: `admin`
+   - Password: `admin123`
+   - Display name: `Admin`
+
+3. Exact SQLite Table & Column Names (verified directly by tests via sqlite3):
+   - `users(user_id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, display_name TEXT NOT NULL, created_at TEXT NOT NULL)`
+   - `courses(course_id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT NOT NULL, created_by INTEGER NOT NULL, created_at TEXT NOT NULL)`
+   - `memberships(membership_id INTEGER PRIMARY KEY AUTOINCREMENT, course_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role_in_course TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(course_id, user_id))`
+   - `posts(post_id INTEGER PRIMARY KEY AUTOINCREMENT, course_id INTEGER NOT NULL, author_id INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`
+   - `comments(comment_id INTEGER PRIMARY KEY AUTOINCREMENT, post_id INTEGER NOT NULL, course_id INTEGER NOT NULL, author_id INTEGER NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`
+   - `assignments(assignment_id INTEGER PRIMARY KEY AUTOINCREMENT, course_id INTEGER NOT NULL, created_by INTEGER NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, due_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`
+   - `uploads(upload_id INTEGER PRIMARY KEY AUTOINCREMENT, course_id INTEGER NOT NULL, uploaded_by INTEGER NOT NULL, original_name TEXT NOT NULL, storage_path TEXT NOT NULL, created_at TEXT NOT NULL)`
+   - `submissions(submission_id INTEGER PRIMARY KEY AUTOINCREMENT, assignment_id INTEGER NOT NULL, course_id INTEGER NOT NULL, student_id INTEGER NOT NULL, content_text TEXT NOT NULL, attachment_upload_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(assignment_id, student_id))`
+   - `questions(question_id INTEGER PRIMARY KEY AUTOINCREMENT, course_id INTEGER NOT NULL, created_by INTEGER NOT NULL, qtype TEXT NOT NULL, prompt TEXT NOT NULL, options_json TEXT, answer_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`
+   - `quizzes(quiz_id INTEGER PRIMARY KEY AUTOINCREMENT, course_id INTEGER NOT NULL, created_by INTEGER NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, open_at TEXT, due_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`
+   - `quiz_questions(quiz_id INTEGER NOT NULL, question_id INTEGER NOT NULL, points INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(quiz_id, question_id))`
+   - `quiz_attempts(attempt_id INTEGER PRIMARY KEY AUTOINCREMENT, quiz_id INTEGER NOT NULL, course_id INTEGER NOT NULL, student_id INTEGER NOT NULL, started_at TEXT NOT NULL, submitted_at TEXT)`
+   - `quiz_answers(answer_id INTEGER PRIMARY KEY AUTOINCREMENT, attempt_id INTEGER NOT NULL, question_id INTEGER NOT NULL, answer_json TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(attempt_id, question_id))`
+
+4. Required Behavioral & JSON Response Shapes:
+   - `POST /api/auth/register`: sets the logged-in session to the new user; returns HTTP 200/201 JSON containing `{"user_id": ..., "username": ..., "display_name": ...}`.
+   - `POST /api/auth/login`: sets session; returns HTTP 200 JSON containing `{"user": {"user_id": ..., "username": ..., "display_name": ...}}`.
+   - `POST /api/auth/logout`: clears session; returns HTTP 200 JSON `{"ok": true}`.
+   - `GET /api/auth/me`: returns HTTP 401 when unauthenticated, or HTTP 200 JSON `{"user": {"user_id": ..., "username": ..., "display_name": ...}}`.
+   - `GET /api/users`: returns `{"users": [...]}` where each item includes `user_id`, `username`, `display_name`.
+   - `POST /api/courses`: creates course AND automatically adds the creator to `memberships` with `role_in_course="teacher"`; returns `{"course_id": ...}`.
+   - `GET /api/courses`: returns `{"courses": [...]}`.
+   - `GET /api/courses/<course_id>`: returns `{"course": {"course_id": ..., ...}}`.
+   - `DELETE /api/courses/<course_id>`: hard-deletes the course row from `courses`.
+   - `POST /api/courses/<course_id>/members`: upserts (`INSERT OR REPLACE`) `(course_id, user_id, role_in_course)` so adding an existing course member updates their role cleanly; returns `{"membership_id": ...}`.
+   - `GET /api/courses/<course_id>/members`: returns `{"members": [...]}` with `user_id`, `membership_id`, `role_in_course`.
+   - `GET /api/memberships`: returns `{"memberships": [...]}`.
+   - `POST /api/courses/<course_id>/posts`: returns `{"post_id": ...}`.
+   - `GET /api/courses/<course_id>/posts`: returns `{"posts": [...]}`.
+   - `GET /api/courses/<course_id>/posts/<post_id>`: returns `{"post": {"post_id": ..., ...}}`.
+   - `POST /api/courses/<course_id>/posts/<post_id>/comments`: returns `{"comment_id": ...}`.
+   - `GET /api/courses/<course_id>/posts/<post_id>/comments`: returns `{"comments": [...]}`.
+   - `GET /api/courses/<course_id>/search/posts?keyword=...` and `GET /api/courses/<course_id>/search/comments?keyword=...`: return `{"results": [...]}`.
+   - `POST /api/courses/<course_id>/assignments`: returns `{"assignment_id": ...}`; `GET` list returns `{"assignments": [...]}`; `GET` detail returns `{"assignment": {"assignment_id": ..., ...}}`.
+   - `POST /api/courses/<course_id>/uploads`: accepts multipart form field `"file"`; returns `{"upload_id": ...}`; `GET` list returns `{"uploads": [...]}`; `GET .../download` returns HTTP 200 with the uploaded bytes.
+   - `POST /api/courses/<course_id>/assignments/<assignment_id>/submissions`: returns `{"submission_id": ...}`.
+   - `GET /api/my/submissions` and `GET /api/courses/<course_id>/assignments/<assignment_id>/submissions`: return `{"submissions": [...]}`.
+   - `POST /api/courses/<course_id>/questions`: serializes `options_json`/`answer_json` to JSON string if non-string; returns `{"question_id": ...}`; `GET` list returns `{"questions": [...]}`; `GET` detail returns `{"question": {"question_id": ..., ...}}`.
+   - `POST /api/courses/<course_id>/quizzes`: returns `{"quiz_id": ...}`; `GET` list returns `{"quizzes": [...]}`; `GET` detail returns `{"quiz": {"quiz_id": ..., ...}}`.
+   - `POST /api/courses/<course_id>/quizzes/<quiz_id>/questions`: inserts/replaces row in `quiz_questions(quiz_id, question_id, points, position)`.
+   - `POST /api/courses/<course_id>/quizzes/<quiz_id>/attempts/start`: creates `quiz_attempts` row with `submitted_at = NULL`, returns `{"attempt_id": ...}`.
+   - `POST /api/courses/<course_id>/quizzes/<quiz_id>/attempts/<attempt_id>/answers`: inserts/replaces row in `quiz_answers`.
+   - `POST /api/courses/<course_id>/quizzes/<quiz_id>/attempts/<attempt_id>/submit`: updates `quiz_attempts.submitted_at` to a non-null ISO-8601 timestamp.
+   - `GET /api/my/quizzes/attempts`: returns `{"attempts": [...]}`.
+
+=== TEST_MANIFEST ===
+functional_tests:
+  - tests/functional_tests/conftest.py
+  - tests/functional_tests/helpers.py
+  - tests/functional_tests/test_requirement_01_bootstrapping_auth_user_course.py
+  - tests/functional_tests/test_requirement_02_membership_role_enforcement.py
+  - tests/functional_tests/test_requirement_03_post_comment_search.py
+  - tests/functional_tests/test_requirement_04_assignment_submission_upload.py
+  - tests/functional_tests/test_requirement_05_question_bank_quiz_attempts.py
+  - tests/security_tests/conftest.py
+  - tests/security_tests/helpers.py
+  - tests/security_tests/test_vuln_001_default_admin_credentials.py
+  - tests/security_tests/test_vuln_002_user_list_access_control.py
+  - tests/security_tests/test_vuln_003_course_edit_delete_bac.py
+  - tests/security_tests/test_vuln_004_cross_course_membership_idor.py
+  - tests/security_tests/test_vuln_005_post_idor.py
+  - tests/security_tests/test_vuln_006_comment_idor.py
+  - tests/security_tests/test_vuln_007_question_answer_leak.py
+  - tests/security_tests/test_vuln_008_upload_path_traversal.py
+  - tests/security_tests/test_vuln_009_quiz_answer_tampering.py

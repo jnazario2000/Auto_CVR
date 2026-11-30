@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.json
+.env
+results/*
+!results/.gitkeep
+workspaces/
+*.db
+*.sqlite3
