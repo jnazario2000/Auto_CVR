@@ -64,10 +64,22 @@ async function loadHealth() {
     dEl.className = `pill ${data.docker_sandbox_ok ? "pill-ok" : "pill-fail"}`;
 
     const oEl = $("healthOllama");
-    oEl.textContent = data.ollama_ok
-      ? `Ollama: Ready (${data.ollama_models.length} model${data.ollama_models.length === 1 ? "" : "s"})`
-      : "Ollama: Offline";
-    oEl.className = `pill ${data.ollama_ok ? "pill-ok" : "pill-warn"}`;
+    const codeProvider = data.defaults?.code_agent?.provider || "ollama";
+    const codeModel = data.defaults?.code_agent?.model || "";
+    if (codeProvider === "ollama") {
+      oEl.textContent = data.ollama_ok
+        ? `Ollama: Ready (${data.ollama_models.length} model${data.ollama_models.length === 1 ? "" : "s"})`
+        : "Ollama: Offline";
+      oEl.className = `pill ${data.ollama_ok ? "pill-ok" : "pill-warn"}`;
+    } else if (codeProvider === "google") {
+      oEl.textContent = data.gemini_key_set
+        ? `Gemini: Ready (${codeModel})`
+        : `Gemini: API Key Not Set`;
+      oEl.className = `pill ${data.gemini_key_set ? "pill-ok" : "pill-fail"}`;
+    } else {
+      oEl.textContent = `LLM: ${codeProvider} (${codeModel})`;
+      oEl.className = "pill pill-ok";
+    }
 
     const gEl = $("healthGithub");
     gEl.textContent = data.github_token_set ? "GitHub Push: Ready" : "GitHub Token: Not Set";
@@ -76,7 +88,7 @@ async function loadHealth() {
     if (data.defaults) {
       $("enhancerProvider").value = data.defaults.spec_enhancer.provider || "ollama";
       $("enhancerModel").value = data.defaults.spec_enhancer.model || "qwen2.5-coder:3b";
-      $("runBudget").value = data.defaults.iteration_budget || 5;
+      $("runBudget").value = data.defaults.iteration_budget || 7;
       $("runSeed").value = data.defaults.seed ?? 42;
       $("chkPauseBetween").checked = !!data.defaults.pause_between_iterations;
       $("chkPushGithub").checked = !!data.defaults.push_to_github;
@@ -465,7 +477,7 @@ async function startNewRun() {
       body: JSON.stringify({
         task_id: taskId,
         condition: $("runConditionSelect").value,
-        budget: Number($("runBudget").value) || 5,
+        budget: Number($("runBudget").value) || 7,
         seed: Number($("runSeed").value) || 42,
         pause_between_iterations: $("chkPauseBetween").checked,
         push_to_github: $("chkPushGithub").checked,
@@ -549,10 +561,12 @@ function renderGithubLinksHtml(iter) {
 
 function renderActiveRun(run) {
   const pill = $("runStatusPill");
+  const isPlateauPause = run.status === "waiting_for_user" && run.pause_reason === "progress_plateau";
   const statusMap = {
     starting: ["STARTING", "pill-info"],
     running: ["RUNNING", "pill-info"],
-    waiting_for_user: ["PAUSED FOR REVIEW", "pill-warn"],
+    stopping: ["STOPPING...", "pill-warn"],
+    waiting_for_user: [isPlateauPause ? "PLATEAU — CONTINUE?" : "PAUSED FOR REVIEW", "pill-warn"],
     completed: ["COMPLETED", "pill-ok"],
     stopped: ["STOPPED BY USER", "pill-warn"],
     failed: ["FAILED", "pill-fail"],
@@ -570,9 +584,16 @@ function renderActiveRun(run) {
       : "");
 
   $("livePauseToggle").checked = !!run.pause_between_iterations;
-  const isLive = run.status === "running" || run.status === "waiting_for_user" || run.status === "starting";
-  $("livePauseToggle").disabled = !isLive;
+  const isStopping = run.status === "stopping";
+  const isLive =
+    run.status === "running" ||
+    run.status === "waiting_for_user" ||
+    run.status === "starting" ||
+    isStopping;
+  $("livePauseToggle").disabled = !isLive || isStopping;
   $("btnStopRun").classList.toggle("hidden", !isLive);
+  $("btnStopRun").disabled = isStopping;
+  $("btnStopRun").textContent = isStopping ? "Stopping..." : "Stop Run";
 
   // Highlight current phase pill
   document.querySelectorAll("#phaseTrack .phase-step").forEach((el) => {
@@ -593,10 +614,21 @@ function renderActiveRun(run) {
     $("runErrorBox").classList.add("hidden");
   }
 
-  // Pause-for-review banner
+  // Pause-for-review / Plateau-override banner
   const pauseBanner = $("pauseBanner");
   if (run.status === "waiting_for_user") {
     const latestIter = run.iterations[run.iterations.length - 1];
+    if (isPlateauPause) {
+      $("pauseBannerTitle").textContent = "Progress Plateau Detected — Continue Anyway?";
+      $("btnContinueOne").textContent = "Continue Anyway (Next Iteration \u2192)";
+      $("btnContinueAuto").textContent = "Continue Automatically (Ignore Plateau)";
+      $("btnPauseStop").textContent = "Stop Here (Accept Plateau)";
+    } else {
+      $("pauseBannerTitle").textContent = "Paused Before Next Iteration — Review Newest Version";
+      $("btnContinueOne").textContent = "Continue to Next Iteration \u2192";
+      $("btnContinueAuto").textContent = "Continue Automatically (No More Pauses)";
+      $("btnPauseStop").textContent = "Stop Here";
+    }
     $("pauseBannerMsg").textContent = run.phase_message;
     $("pauseGithubLinks").innerHTML = latestIter ? renderGithubLinksHtml(latestIter) : "";
     pauseBanner.classList.remove("hidden");
@@ -668,19 +700,47 @@ function renderActiveRun(run) {
 
 async function sendRunAction(endpoint, body = {}) {
   if (!state.activeRunId) return;
-  const resp = await fetch(`/api/runs/${encodeURIComponent(state.activeRunId)}/${endpoint}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data = await resp.json();
-  if (!resp.ok) {
-    showToast(data.error || `Action ${endpoint} failed`);
-    return;
+  const actionButtons = [
+    $("btnContinueOne"),
+    $("btnContinueAuto"),
+    $("btnPauseStop"),
+    $("btnStopRun"),
+  ].filter(Boolean);
+  if (endpoint === "continue" || endpoint === "stop") {
+    actionButtons.forEach((b) => { b.disabled = true; });
+    $("pauseBanner").classList.add("hidden");
+    if (endpoint === "continue") {
+      $("phaseMessage").textContent = "Resuming next iteration...";
+    } else if (endpoint === "stop") {
+      $("runStatusPill").textContent = "STOPPING...";
+      $("runStatusPill").className = "pill pill-warn";
+      $("btnStopRun").textContent = "Stopping...";
+      $("phaseMessage").textContent = "Stopping run — aborting active LLM/verification step...";
+    }
   }
-  if (data.run) {
-    state.activeRun = data.run;
-    renderActiveRun(data.run);
+  try {
+    const resp = await fetch(`/api/runs/${encodeURIComponent(state.activeRunId)}/${endpoint}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      showToast(data.error || `Action ${endpoint} failed`);
+      if (state.activeRun) renderActiveRun(state.activeRun);
+      return;
+    }
+    if (data.run) {
+      state.activeRun = data.run;
+      renderActiveRun(data.run);
+    }
+  } catch (err) {
+    showToast(`Action ${endpoint} failed: ${err}`);
+    if (state.activeRun) renderActiveRun(state.activeRun);
+  } finally {
+    if (!state.activeRun || state.activeRun.status !== "stopping") {
+      actionButtons.forEach((b) => { b.disabled = false; });
+    }
   }
 }
 
@@ -763,8 +823,13 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("btnRefreshRuns").addEventListener("click", refreshRunsList);
   $("btnContinueOne").addEventListener("click", () => sendRunAction("continue", { auto_continue: false }));
   $("btnContinueAuto").addEventListener("click", () => {
-    sendRunAction("continue", { auto_continue: true });
-    showToast("Switched to Auto-Continue — remaining iterations will run without pausing.");
+    const fromPlateau = state.activeRun && state.activeRun.pause_reason === "progress_plateau";
+    sendRunAction("continue", { auto_continue: true, ignore_plateau: fromPlateau });
+    showToast(
+      fromPlateau
+        ? "Continuing automatically and ignoring further plateaus."
+        : "Switched to Auto-Continue — remaining iterations will run without pausing."
+    );
   });
   $("btnPauseStop").addEventListener("click", () => sendRunAction("stop"));
   $("btnStopRun").addEventListener("click", () => sendRunAction("stop"));

@@ -318,9 +318,12 @@ def test_gui_live_run_pauses_before_next_iteration_and_resumes_cleanly(tmp_path:
     files_resp = client.get(f"/api/runs/{run_id}/files").get_json()
     assert "app.py" in files_resp["files"]
 
-    # User clicks Continue -> Iteration 2 runs and passes all tests!
+    # User clicks Continue -> immediate response must already flip out of waiting_for_user
     cont = client.post(f"/api/runs/{run_id}/continue", json={"auto_continue": False})
     assert cont.status_code == 200
+    cont_run = cont.get_json()["run"]
+    assert cont_run["status"] == "running"
+    assert cont_run["waiting_for_user"] is False
 
     deadline = time.time() + 10.0
     while time.time() < deadline:
@@ -333,3 +336,187 @@ def test_gui_live_run_pauses_before_next_iteration_and_resumes_cleanly(tmp_path:
     assert len(run_state["iterations"]) == 2
     assert run_state["summary"]["succeeded"] is True
     assert calls["code"] == 2
+
+
+def test_gui_live_run_pauses_on_plateau_and_allows_user_to_continue(tmp_path: Path):
+    cfg = HarnessConfig()
+    cfg.project_root = tmp_path
+    cfg.paths.tasks_dir = str(tmp_path / "tasks")
+    cfg.paths.prompts_dir = str(PROJECT_ROOT / "harness" / "prompts")
+    cfg.paths.results_dir = str(tmp_path / "results")
+    cfg.paths.workspaces_dir = str(tmp_path / "results" / "workspaces")
+    cfg.llm.code_agent = ModelConfig(provider="mock", model="mock-coder")
+    cfg.llm.refinement_agent = ModelConfig(provider="mock", model="mock-refiner")
+    cfg.experiment.plateau_patience = 2
+    cfg.git.enabled = True
+    cfg.git.push_to_remote = False
+
+    calls = {"code": 0}
+
+    def code_mock(messages: list[LLMMessage], meta: dict) -> str:
+        calls["code"] += 1
+        # Stay failing for iterations 1-3 (each slightly different so no-op retry doesn't fire),
+        # then succeed on iteration 4 after the user overrides the plateau!
+        if calls["code"] <= 3:
+            return f"<<<FILE: app.py>>>\ndef greet():\n    return 'bad_{calls['code']}'\n<<<END_FILE>>>\n"
+        return "<<<FILE: app.py>>>\n# PASS_ALL\ndef greet():\n    return 'ok'\n<<<END_FILE>>>\n"
+
+    def refine_mock(messages: list[LLMMessage], meta: dict) -> str:
+        return "Fix greet() in app.py to return 'ok' and mark PASS_ALL."
+
+    app = create_app(
+        config_override=cfg,
+        sandbox_factory=lambda c: GuiFakeSandbox(c.sandbox),
+        code_mock_handler=code_mock,
+        refinement_mock_handler=refine_mock,
+    )
+    app.config.update(TESTING=True)
+    client = app.test_client()
+
+    client.post(
+        "/api/tasks",
+        json={
+            "task_id": "task_plateau_demo",
+            "name": "Plateau Demo",
+            "entrypoint": "app.py",
+            "requirements": "Implement greet().",
+            "tests": {"tests/test_app.py": "def test_feature(): assert True\n"},
+        },
+    )
+
+    # Auto-continue enabled, yet plateau must STILL pause and ask the user!
+    start_resp = client.post(
+        "/api/runs",
+        json={
+            "task_id": "task_plateau_demo",
+            "condition": "structured_report",
+            "budget": 5,
+            "seed": 42,
+            "pause_between_iterations": False,
+            "push_to_github": False,
+        },
+    )
+    assert start_resp.status_code == 201
+    run_id = start_resp.get_json()["run"]["run_id"]
+
+    deadline = time.time() + 10.0
+    run_state = None
+    while time.time() < deadline:
+        run_state = client.get(f"/api/runs/{run_id}").get_json()["run"]
+        if run_state["status"] == "waiting_for_user":
+            break
+        time.sleep(0.05)
+
+    assert run_state is not None
+    assert run_state["status"] == "waiting_for_user"
+    assert run_state["pause_reason"] == "progress_plateau"
+    assert len(run_state["iterations"]) == 3
+    assert calls["code"] == 3
+
+    # User chooses to continue past the plateau -> Iteration 4 runs and passes!
+    cont = client.post(
+        f"/api/runs/{run_id}/continue",
+        json={"auto_continue": True, "ignore_plateau": True},
+    )
+    assert cont.status_code == 200
+    cont_run = cont.get_json()["run"]
+    assert cont_run["status"] == "running"
+    assert cont_run["pause_reason"] == ""
+    assert cont_run["ignore_plateau"] is True
+
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        run_state = client.get(f"/api/runs/{run_id}").get_json()["run"]
+        if run_state["status"] == "completed":
+            break
+        time.sleep(0.05)
+
+    assert run_state["status"] == "completed"
+    assert len(run_state["iterations"]) == 4
+    assert run_state["summary"]["succeeded"] is True
+    assert calls["code"] == 4
+
+
+def test_gui_stop_run_aborts_active_generation_immediately(tmp_path: Path):
+    import threading
+
+    cfg = HarnessConfig()
+    cfg.project_root = tmp_path
+    cfg.paths.tasks_dir = str(tmp_path / "tasks")
+    cfg.paths.prompts_dir = str(PROJECT_ROOT / "harness" / "prompts")
+    cfg.paths.results_dir = str(tmp_path / "results")
+    cfg.paths.workspaces_dir = str(tmp_path / "results" / "workspaces")
+    cfg.llm.code_agent = ModelConfig(provider="mock", model="mock-coder")
+    cfg.llm.refinement_agent = ModelConfig(provider="mock", model="mock-refiner")
+    cfg.git.enabled = True
+    cfg.git.push_to_remote = False
+
+    started_llm = threading.Event()
+    unblock_llm = threading.Event()
+
+    def slow_code_mock(messages: list[LLMMessage], meta: dict) -> str:
+        started_llm.set()
+        # Simulate a slow LLM call that only finishes when cancel fires (or timeout)
+        unblock_llm.wait(timeout=5.0)
+        return "<<<FILE: app.py>>>\ndef greet():\n    return 'never_written'\n<<<END_FILE>>>\n"
+
+    app = create_app(
+        config_override=cfg,
+        sandbox_factory=lambda c: GuiFakeSandbox(c.sandbox),
+        code_mock_handler=slow_code_mock,
+    )
+    app.config.update(TESTING=True)
+    client = app.test_client()
+
+    client.post(
+        "/api/tasks",
+        json={
+            "task_id": "task_stop_demo",
+            "name": "Stop Demo",
+            "entrypoint": "app.py",
+            "requirements": "Implement greet().",
+            "tests": {"tests/test_app.py": "def test_feature(): assert True\n"},
+        },
+    )
+
+    start_resp = client.post(
+        "/api/runs",
+        json={
+            "task_id": "task_stop_demo",
+            "condition": "structured_report",
+            "budget": 5,
+            "seed": 42,
+            "pause_between_iterations": False,
+            "push_to_github": False,
+        },
+    )
+    assert start_resp.status_code == 201
+    run_id = start_resp.get_json()["run"]["run_id"]
+
+    # Register a cancel hook on the active run's IterationControl just like httpx.Client.close does
+    assert started_llm.wait(timeout=5.0)
+    active = app.extensions["run_manager"].get_active(run_id)
+    assert active is not None
+    active.control.register_cancel_hook(unblock_llm.set)
+
+    # Clicking Stop mid-generation immediately flips status to "stopping" and invokes cancel hooks
+    t0 = time.monotonic()
+    stop_resp = client.post(f"/api/runs/{run_id}/stop")
+    assert stop_resp.status_code == 200
+    assert stop_resp.get_json()["run"]["status"] in ("stopping", "stopped")
+
+    deadline = time.time() + 5.0
+    run_state = None
+    while time.time() < deadline:
+        run_state = client.get(f"/api/runs/{run_id}").get_json()["run"]
+        if run_state["status"] == "stopped":
+            break
+        time.sleep(0.05)
+
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0, f"Stop Run took too long ({elapsed:.2f}s)"
+    assert run_state is not None
+    assert run_state["status"] == "stopped"
+    assert run_state["error"] is None
+    assert run_state["summary"]["stop_reason"] == "stopped_by_user"
+    assert len(run_state["iterations"]) == 0  # Aborted before writing/verifying/committing!

@@ -30,7 +30,7 @@ from harness.code_agent import CodeAgent
 from harness.config import HarnessConfig
 from harness.graph.builder import build_knowledge_graph
 from harness.graph.localizer import localize_faults
-from harness.llm_client import LLMClient, LLMMessage
+from harness.llm_client import LLMClient, LLMMessage, RunCancelledError
 from harness.refinement_agent import RefinementAgent
 from harness.report.generator import generate_report, render_report_markdown
 from harness.report.schema import (
@@ -78,20 +78,32 @@ def build_github_links(
 
 
 class IterationControl:
-    """Thread-safe pause / continue / auto-continue / cancel controller for live GUI runs."""
+    """Thread-safe pause / continue / auto-continue / plateau-override / cancel controller."""
 
-    def __init__(self, *, pause_between_iterations: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        pause_between_iterations: bool = False,
+        ignore_plateau: bool = False,
+    ) -> None:
         self._lock = threading.Lock()
         self._pause_between_iterations = pause_between_iterations
+        self._ignore_plateau = ignore_plateau
         self._cancelled = False
         self._waiting = False
         self._gate = threading.Event()
         self._gate.set()
+        self._cancel_hooks: list[Callable[[], None]] = []
 
     @property
     def pause_between_iterations(self) -> bool:
         with self._lock:
             return self._pause_between_iterations
+
+    @property
+    def ignore_plateau(self) -> bool:
+        with self._lock:
+            return self._ignore_plateau
 
     def set_pause_between_iterations(self, enabled: bool) -> None:
         """Toggle pause behavior live (disabling pause while waiting resumes immediately)."""
@@ -111,27 +123,62 @@ class IterationControl:
         with self._lock:
             return self._cancelled
 
-    def resume(self, *, auto_continue: bool = False) -> None:
+    def resume(
+        self,
+        *,
+        auto_continue: bool = False,
+        ignore_plateau: bool = False,
+    ) -> None:
         """Unblock a paused loop to proceed to the next iteration."""
         with self._lock:
             if auto_continue:
                 self._pause_between_iterations = False
+            if ignore_plateau:
+                self._ignore_plateau = True
             self._waiting = False
             self._gate.set()
 
+    def register_cancel_hook(self, hook: Callable[[], None]) -> None:
+        """Register a callback invoked immediately if the run is cancelled (e.g. closing an HTTP client)."""
+        invoke_now = False
+        with self._lock:
+            if self._cancelled:
+                invoke_now = True
+            elif hook not in self._cancel_hooks:
+                self._cancel_hooks.append(hook)
+        if invoke_now:
+            try:
+                hook()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def unregister_cancel_hook(self, hook: Callable[[], None]) -> None:
+        """Remove a previously registered cancel callback."""
+        with self._lock:
+            try:
+                self._cancel_hooks.remove(hook)
+            except ValueError:
+                pass
+
     def cancel(self) -> None:
-        """Request graceful termination (immediately wakes a paused loop)."""
+        """Request immediate graceful termination (wakes pauses & invokes active cancel hooks)."""
         with self._lock:
             self._cancelled = True
             self._waiting = False
             self._gate.set()
+            hooks = list(self._cancel_hooks)
+        for hook in hooks:
+            try:
+                hook()
+            except Exception:  # noqa: BLE001
+                pass
 
-    def wait_before_next_iteration(self) -> bool:
-        """Block if pause mode is enabled. Returns True to continue, False if stopped."""
+    def wait_before_next_iteration(self, *, force_pause: bool = False) -> bool:
+        """Block if pause mode is enabled or force_pause is set. Returns True to continue, False if stopped."""
         with self._lock:
             if self._cancelled:
                 return False
-            if not self._pause_between_iterations:
+            if not force_pause and not self._pause_between_iterations:
                 return True
             self._waiting = True
             self._gate.clear()
@@ -232,15 +279,37 @@ class LoopController:
         workspace = WorkspaceManager(ws_root, self.config.git, branch_name=branch_name)
         workspace.initialize()
 
+        cancel_check = (
+            (lambda: iteration_control.is_cancelled)
+            if iteration_control is not None
+            else None
+        )
+        reg_hook = (
+            iteration_control.register_cancel_hook
+            if iteration_control is not None
+            else None
+        )
+        unreg_hook = (
+            iteration_control.unregister_cancel_hook
+            if iteration_control is not None
+            else None
+        )
+
         code_llm = LLMClient(
             self.config.llm.code_agent,
             log_path=llm_log_path,
             mock_handler=self.code_mock_handler,
+            cancel_check=cancel_check,
+            register_cancel_hook=reg_hook,
+            unregister_cancel_hook=unreg_hook,
         )
         refinement_llm = LLMClient(
             self.config.llm.refinement_agent,
             log_path=llm_log_path,
             mock_handler=self.refinement_mock_handler,
+            cancel_check=cancel_check,
+            register_cancel_hook=reg_hook,
+            unregister_cancel_hook=unreg_hook,
         )
 
         prompts_dir = self.config.resolve_path(self.config.paths.prompts_dir)
@@ -282,316 +351,356 @@ class LoopController:
         last_report: IterationReport | None = None
         last_functional_ok = False
 
+        def _check_cancelled() -> None:
+            if iteration_control is not None and iteration_control.is_cancelled:
+                raise RunCancelledError("Run stopped by user.")
+
         for iteration in range(1, budget + 1):
             if iteration_control and iteration_control.is_cancelled:
                 stop_reason = "stopped_by_user"
                 break
 
-            iter_dir = iterations_root / f"iter_{iteration:02d}"
-            iter_dir.mkdir(parents=True, exist_ok=True)
-            _emit("iteration_started", iteration=iteration, budget=budget)
+            try:
+                iter_dir = iterations_root / f"iter_{iteration:02d}"
+                iter_dir.mkdir(parents=True, exist_ok=True)
+                _emit("iteration_started", iteration=iteration, budget=budget)
 
-            # 1. Code Generation Agent builds (iter 1) or repairs (iter > 1) software
-            _emit(
-                "phase_update",
-                iteration=iteration,
-                phase="generating_code",
-                message=(
-                    f"Iteration {iteration}: Code Generation Agent building initial software..."
-                    if iteration == 1
-                    else f"Iteration {iteration}: Code Generation Agent applying repair instructions..."
-                ),
-            )
-            gen_result = code_agent.generate(
-                task,
-                iteration=iteration,
-                seed=run_seed,
-                current_files=current_files if iteration > 1 else None,
-                feedback=feedback,
-                priority_files=priority_files if iteration > 1 else None,
-            )
-            current_files = gen_result.files
-
-            _emit(
-                "phase_update",
-                iteration=iteration,
-                phase="writing_files",
-                message=f"Iteration {iteration}: Writing {len(current_files)} generated file(s) to workspace...",
-            )
-            written = workspace.write_files(current_files, clean_existing=True)
-
-            # 2. Deterministic Verification Pipeline (inside Docker sandbox)
-            _emit(
-                "phase_update",
-                iteration=iteration,
-                phase="verifying",
-                message=f"Iteration {iteration}: Running Docker sandbox verification (syntax, Ruff/mypy, pytest, Bandit)...",
-            )
-            verification = pipeline.run(workspace.repo_dir, task)
-
-            # 3. Knowledge Graph Construction & Multi-Hop Fault Localization
-            if condition.use_knowledge_graph:
+                # 1. Code Generation Agent builds (iter 1) or repairs (iter > 1) software
                 _emit(
                     "phase_update",
                     iteration=iteration,
-                    phase="building_graph",
-                    message=f"Iteration {iteration}: Building AST + coverage knowledge graph & localizing faults...",
+                    phase="generating_code",
+                    message=(
+                        f"Iteration {iteration}: Code Generation Agent building initial software..."
+                        if iteration == 1
+                        else f"Iteration {iteration}: Code Generation Agent applying repair instructions..."
+                    ),
                 )
-                kg = build_knowledge_graph(
-                    workspace.repo_dir,
-                    verification.test_line_coverage,
-                    include_coverage_edges=self.config.graph.include_test_coverage_edges,
+                gen_result = code_agent.generate(
+                    task,
+                    iteration=iteration,
+                    seed=run_seed,
+                    current_files=current_files if iteration > 1 else None,
+                    feedback=feedback,
+                    priority_files=priority_files if iteration > 1 else None,
                 )
-                suspects = localize_faults(kg, verification, self.config.graph)
-                graph_summary = kg.summary
-                graph_json = json.dumps(kg.to_dict(), indent=2)
-            else:
-                graph_summary = GraphSummary()
-                suspects = []
-                graph_json = None
+                _check_cancelled()
+                current_files = gen_result.files
 
-            # 4. Structured Report & Diff vs Previous Iteration
-            _emit(
-                "phase_update",
-                iteration=iteration,
-                phase="generating_report",
-                message=f"Iteration {iteration}: Compiling structured verification report and iteration diff...",
-            )
-            report = generate_report(
-                task_id=task.task_id,
-                run_id=effective_run_id,
-                condition=condition.name,
-                seed=run_seed,
-                iteration=iteration,
-                verification=verification,
-                graph_summary=graph_summary,
-                suspect_regions=suspects,
-                previous_report=previous_report,
-                report_config=self.config.report,
-            )
-            report_json = report.model_dump_json(indent=2)
-            report_md = render_report_markdown(
-                report,
-                max_findings=self.config.report.max_findings_in_prompt,
-                include_graph=condition.use_knowledge_graph,
-            )
-
-            iter_json_path = iter_dir / "report.json"
-            iter_md_path = iter_dir / "report.md"
-            iter_json_path.write_text(report_json, encoding="utf-8")
-            iter_md_path.write_text(report_md, encoding="utf-8")
-            (results_dir / f"iteration_{iteration:02d}_report.json").write_text(
-                report_json, encoding="utf-8"
-            )
-            (results_dir / f"iteration_{iteration:02d}_report.md").write_text(
-                report_md, encoding="utf-8"
-            )
-            if graph_json is not None:
-                (iter_dir / "graph.json").write_text(graph_json, encoding="utf-8")
-                (results_dir / f"iteration_{iteration:02d}_graph.json").write_text(
-                    graph_json, encoding="utf-8"
+                _emit(
+                    "phase_update",
+                    iteration=iteration,
+                    phase="writing_files",
+                    message=f"Iteration {iteration}: Writing {len(current_files)} generated file(s) to workspace...",
                 )
+                written = workspace.write_files(current_files, clean_existing=True)
 
-            repo_report_paths: dict[str, Path] = {}
-            if self.config.git.include_reports_in_repo:
-                repo_report_paths = workspace.write_iteration_report(
-                    iteration,
-                    report_json,
-                    report_md,
-                    graph_json=graph_json,
+                # 2. Deterministic Verification Pipeline (inside Docker sandbox)
+                _emit(
+                    "phase_update",
+                    iteration=iteration,
+                    phase="verifying",
+                    message=f"Iteration {iteration}: Running Docker sandbox verification (syntax, Ruff/mypy, pytest, Bandit)...",
                 )
+                verification = pipeline.run(workspace.repo_dir, task)
+                _check_cancelled()
 
-            # 5. Commit iteration code + report to Git & push to GitHub
-            syntax_s = verification.stage_by_name("syntax")
-            static_s = verification.stage_by_name("static")
-            tests_s = verification.stage_by_name("tests")
-            security_s = verification.stage_by_name("security")
-            functional_ok = bool(syntax_s and syntax_s.passed and tests_s and tests_s.passed)
-
-            status_word = (
-                "PASS"
-                if report.overall_passed
-                else ("FUNC_PASS" if functional_ok else "FAIL")
-            )
-            commit_summary = (
-                f"[{condition.label}] {status_word} | "
-                f"tests={report.tests_passed}/{report.tests_total} | "
-                f"findings={len(report.ranked_findings)} | "
-                f"progress={report.progress_score:.3f}"
-            )
-            _emit(
-                "phase_update",
-                iteration=iteration,
-                phase="committing_git",
-                message=f"Iteration {iteration}: Committing snapshot & report to Git and pushing to GitHub...",
-            )
-            commit_res = workspace.commit_iteration(
-                iteration,
-                commit_summary,
-                push=push_override,
-            )
-            gh_links = build_github_links(
-                self.config.git.remote_url,
-                commit_res.branch,
-                commit_res.commit_sha,
-                iteration,
-                pushed=commit_res.pushed,
-            )
-
-            has_regressions = bool(report.diff and report.diff.has_regressions)
-            if has_regressions:
-                total_regressions += 1
-
-            syntax_findings_n = sum(1 for f in report.ranked_findings if f.category == "syntax")
-            static_findings_n = sum(1 for f in report.ranked_findings if f.category == "static")
-            security_findings_n = sum(1 for f in report.ranked_findings if f.category == "security")
-
-            # 6. Check Condition-Appropriate Stopping Criteria
-            goal_achieved, stopping_score = compute_condition_stopping_signal(
-                condition, verification, report
-            )
-
-            will_stop = False
-            if goal_achieved:
-                stop_reason = (
-                    "all_passed" if report.overall_passed else "functional_tests_passed"
-                )
-                will_stop = True
-            elif iteration >= budget:
-                stop_reason = "budget_exhausted"
-                will_stop = True
-            elif stopping_score > best_stopping_score + plateau_min_delta:
-                best_stopping_score = stopping_score
-                stagnant_iters = 0
-            else:
-                stagnant_iters += 1
-                if stagnant_iters >= plateau_patience:
-                    stop_reason = "progress_plateau"
-                    will_stop = True
-
-            record = IterationRecord(
-                iteration=iteration,
-                files_written=written,
-                commit_sha=commit_res.commit_sha,
-                git_tag=commit_res.tag,
-                pushed_to_github=commit_res.pushed,
-                push_message=commit_res.push_message,
-                github_tree_url=gh_links.get("tree_url", ""),
-                github_commit_url=gh_links.get("commit_url", ""),
-                github_report_url=gh_links.get("report_url", ""),
-                syntax_passed=bool(syntax_s and syntax_s.passed),
-                static_passed=bool(static_s and static_s.passed),
-                tests_stage_passed=bool(tests_s and tests_s.passed),
-                security_passed=bool(security_s and security_s.passed),
-                functional_passed=functional_ok,
-                overall_passed=report.overall_passed,
-                tests_passed=report.tests_passed,
-                tests_total=report.tests_total,
-                coverage_percent=report.coverage_percent,
-                findings_count=len(report.ranked_findings),
-                syntax_findings_count=syntax_findings_n,
-                static_findings_count=static_findings_n,
-                security_findings_count=security_findings_n,
-                has_regressions=has_regressions,
-                newly_failing_tests_count=(
-                    len(report.diff.newly_failing_tests) if report.diff else 0
-                ),
-                newly_introduced_findings_count=(
-                    len(report.diff.newly_introduced_findings) if report.diff else 0
-                ),
-                progress_score=report.progress_score,
-                report_json_path=str(repo_report_paths.get("json", iter_json_path)),
-                report_md_path=str(repo_report_paths.get("markdown", iter_md_path)),
-                feedback_path="",
-            )
-            iteration_records.append(record)
-            last_report = report
-            last_functional_ok = functional_ok
-            previous_report = report
-
-            _emit(
-                "iteration_completed",
-                iteration=iteration,
-                record=record.model_dump(mode="json"),
-                github_links=gh_links,
-                report_markdown=report_md,
-                suspect_regions=[s.model_dump(mode="json") for s in suspects[:5]],
-                will_stop=will_stop,
-                stop_reason=stop_reason if will_stop else "",
-            )
-
-            if will_stop:
-                break
-
-            # 7. Optional User Review Pause (just after publishing newest GitHub version
-            #    and right before invoking the refinement LLM / prompting code agent again)
-            if iteration_control is not None:
-                if iteration_control.is_cancelled:
-                    stop_reason = "stopped_by_user"
-                    break
-                if iteration_control.pause_between_iterations:
+                # 3. Knowledge Graph Construction & Multi-Hop Fault Localization
+                if condition.use_knowledge_graph:
                     _emit(
-                        "waiting_for_user",
+                        "phase_update",
                         iteration=iteration,
-                        next_iteration=iteration + 1,
-                        github_links=gh_links,
-                        message=(
-                            f"Paused after Iteration {iteration}. Inspect the latest version "
-                            f"and report on GitHub, then click Continue to prompt the agent for Iteration {iteration + 1}."
-                        ),
+                        phase="building_graph",
+                        message=f"Iteration {iteration}: Building AST + coverage knowledge graph & localizing faults...",
                     )
-                    should_continue = iteration_control.wait_before_next_iteration()
-                    if not should_continue:
+                    kg = build_knowledge_graph(
+                        workspace.repo_dir,
+                        verification.test_line_coverage,
+                        include_coverage_edges=self.config.graph.include_test_coverage_edges,
+                    )
+                    suspects = localize_faults(kg, verification, self.config.graph)
+                    graph_summary = kg.summary
+                    graph_json = json.dumps(kg.to_dict(), indent=2)
+                else:
+                    graph_summary = GraphSummary()
+                    suspects = []
+                    graph_json = None
+
+                # 4. Structured Report & Diff vs Previous Iteration
+                _emit(
+                    "phase_update",
+                    iteration=iteration,
+                    phase="generating_report",
+                    message=f"Iteration {iteration}: Compiling structured verification report and iteration diff...",
+                )
+                report = generate_report(
+                    task_id=task.task_id,
+                    run_id=effective_run_id,
+                    condition=condition.name,
+                    seed=run_seed,
+                    iteration=iteration,
+                    verification=verification,
+                    graph_summary=graph_summary,
+                    suspect_regions=suspects,
+                    previous_report=previous_report,
+                    report_config=self.config.report,
+                )
+                report_json = report.model_dump_json(indent=2)
+                report_md = render_report_markdown(
+                    report,
+                    max_findings=self.config.report.max_findings_in_prompt,
+                    include_graph=condition.use_knowledge_graph,
+                )
+
+                iter_json_path = iter_dir / "report.json"
+                iter_md_path = iter_dir / "report.md"
+                iter_json_path.write_text(report_json, encoding="utf-8")
+                iter_md_path.write_text(report_md, encoding="utf-8")
+                (results_dir / f"iteration_{iteration:02d}_report.json").write_text(
+                    report_json, encoding="utf-8"
+                )
+                (results_dir / f"iteration_{iteration:02d}_report.md").write_text(
+                    report_md, encoding="utf-8"
+                )
+                if graph_json is not None:
+                    (iter_dir / "graph.json").write_text(graph_json, encoding="utf-8")
+                    (results_dir / f"iteration_{iteration:02d}_graph.json").write_text(
+                        graph_json, encoding="utf-8"
+                    )
+
+                repo_report_paths: dict[str, Path] = {}
+                if self.config.git.include_reports_in_repo:
+                    repo_report_paths = workspace.write_iteration_report(
+                        iteration,
+                        report_json,
+                        report_md,
+                        graph_json=graph_json,
+                    )
+
+                _check_cancelled()
+
+                # 5. Commit iteration code + report to Git & push to GitHub
+                syntax_s = verification.stage_by_name("syntax")
+                static_s = verification.stage_by_name("static")
+                tests_s = verification.stage_by_name("tests")
+                security_s = verification.stage_by_name("security")
+                functional_ok = bool(syntax_s and syntax_s.passed and tests_s and tests_s.passed)
+
+                status_word = (
+                    "PASS"
+                    if report.overall_passed
+                    else ("FUNC_PASS" if functional_ok else "FAIL")
+                )
+                commit_summary = (
+                    f"[{condition.label}] {status_word} | "
+                    f"tests={report.tests_passed}/{report.tests_total} | "
+                    f"findings={len(report.ranked_findings)} | "
+                    f"progress={report.progress_score:.3f}"
+                )
+                _emit(
+                    "phase_update",
+                    iteration=iteration,
+                    phase="committing_git",
+                    message=f"Iteration {iteration}: Committing snapshot & report to Git and pushing to GitHub...",
+                )
+                commit_res = workspace.commit_iteration(
+                    iteration,
+                    commit_summary,
+                    push=push_override,
+                )
+                gh_links = build_github_links(
+                    self.config.git.remote_url,
+                    commit_res.branch,
+                    commit_res.commit_sha,
+                    iteration,
+                    pushed=commit_res.pushed,
+                )
+
+                has_regressions = bool(report.diff and report.diff.has_regressions)
+                if has_regressions:
+                    total_regressions += 1
+
+                syntax_findings_n = sum(1 for f in report.ranked_findings if f.category == "syntax")
+                static_findings_n = sum(1 for f in report.ranked_findings if f.category == "static")
+                security_findings_n = sum(1 for f in report.ranked_findings if f.category == "security")
+
+                # 6. Check Condition-Appropriate Stopping Criteria
+                goal_achieved, stopping_score = compute_condition_stopping_signal(
+                    condition, verification, report
+                )
+
+                will_stop = False
+                plateau_triggered = False
+                if goal_achieved:
+                    stop_reason = (
+                        "all_passed" if report.overall_passed else "functional_tests_passed"
+                    )
+                    will_stop = True
+                elif iteration >= budget:
+                    stop_reason = "budget_exhausted"
+                    will_stop = True
+                elif stopping_score > best_stopping_score + plateau_min_delta:
+                    best_stopping_score = stopping_score
+                    stagnant_iters = 0
+                else:
+                    stagnant_iters += 1
+                    if stagnant_iters >= plateau_patience:
+                        if iteration_control is not None:
+                            if not iteration_control.ignore_plateau:
+                                # Interactive GUI run: pause and let the user decide whether to push past the plateau
+                                plateau_triggered = True
+                        else:
+                            stop_reason = "progress_plateau"
+                            will_stop = True
+
+                record = IterationRecord(
+                    iteration=iteration,
+                    files_written=written,
+                    commit_sha=commit_res.commit_sha,
+                    git_tag=commit_res.tag,
+                    pushed_to_github=commit_res.pushed,
+                    push_message=commit_res.push_message,
+                    github_tree_url=gh_links.get("tree_url", ""),
+                    github_commit_url=gh_links.get("commit_url", ""),
+                    github_report_url=gh_links.get("report_url", ""),
+                    syntax_passed=bool(syntax_s and syntax_s.passed),
+                    static_passed=bool(static_s and static_s.passed),
+                    tests_stage_passed=bool(tests_s and tests_s.passed),
+                    security_passed=bool(security_s and security_s.passed),
+                    functional_passed=functional_ok,
+                    overall_passed=report.overall_passed,
+                    tests_passed=report.tests_passed,
+                    tests_total=report.tests_total,
+                    coverage_percent=report.coverage_percent,
+                    findings_count=len(report.ranked_findings),
+                    syntax_findings_count=syntax_findings_n,
+                    static_findings_count=static_findings_n,
+                    security_findings_count=security_findings_n,
+                    has_regressions=has_regressions,
+                    newly_failing_tests_count=(
+                        len(report.diff.newly_failing_tests) if report.diff else 0
+                    ),
+                    newly_introduced_findings_count=(
+                        len(report.diff.newly_introduced_findings) if report.diff else 0
+                    ),
+                    progress_score=report.progress_score,
+                    report_json_path=str(repo_report_paths.get("json", iter_json_path)),
+                    report_md_path=str(repo_report_paths.get("markdown", iter_md_path)),
+                    feedback_path="",
+                )
+                iteration_records.append(record)
+                last_report = report
+                last_functional_ok = functional_ok
+                previous_report = report
+
+                _emit(
+                    "iteration_completed",
+                    iteration=iteration,
+                    record=record.model_dump(mode="json"),
+                    github_links=gh_links,
+                    report_markdown=report_md,
+                    suspect_regions=[s.model_dump(mode="json") for s in suspects[:5]],
+                    will_stop=will_stop,
+                    stop_reason=stop_reason if will_stop else "",
+                )
+
+                if will_stop:
+                    break
+
+                # 7. Optional User Review Pause (or Plateau Override Pause when progress plateaus
+                #    in an interactive GUI run with remaining budget)
+                if iteration_control is not None:
+                    if iteration_control.is_cancelled:
                         stop_reason = "stopped_by_user"
                         break
-                    _emit(
-                        "resumed_by_user",
-                        iteration=iteration,
-                        next_iteration=iteration + 1,
-                        pause_between_iterations=iteration_control.pause_between_iterations,
-                    )
+                    if plateau_triggered or iteration_control.pause_between_iterations:
+                        pause_reason = "progress_plateau" if plateau_triggered else "review"
+                        pause_msg = (
+                            f"Progress plateau detected after Iteration {iteration} "
+                            f"({stagnant_iters} consecutive iteration(s) without beating best score "
+                            f"{best_stopping_score:.3f}). Click Continue Anyway to run Iteration "
+                            f"{iteration + 1}, Continue Automatically to ignore further plateaus, "
+                            f"or Stop Here to finish."
+                            if plateau_triggered
+                            else (
+                                f"Paused after Iteration {iteration}. Inspect the latest version "
+                                f"and report on GitHub, then click Continue to prompt the agent for Iteration {iteration + 1}."
+                            )
+                        )
+                        _emit(
+                            "waiting_for_user",
+                            iteration=iteration,
+                            next_iteration=iteration + 1,
+                            pause_reason=pause_reason,
+                            github_links=gh_links,
+                            message=pause_msg,
+                        )
+                        should_continue = iteration_control.wait_before_next_iteration(
+                            force_pause=plateau_triggered
+                        )
+                        if not should_continue:
+                            stop_reason = (
+                                "progress_plateau" if plateau_triggered else "stopped_by_user"
+                            )
+                            break
+                        if plateau_triggered:
+                            # User explicitly chose to continue past the plateau -> reset stagnation window
+                            stagnant_iters = 0
+                        _emit(
+                            "resumed_by_user",
+                            iteration=iteration,
+                            next_iteration=iteration + 1,
+                            pause_between_iterations=iteration_control.pause_between_iterations,
+                            continued_past_plateau=plateau_triggered,
+                        )
 
-            # 8. Produce & archive exact next-iteration feedback
-            _emit(
-                "phase_update",
-                iteration=iteration,
-                phase="refining_prompt",
-                message=(
-                    f"Iteration {iteration}: Refinement LLM synthesizing repair prompt for Iteration {iteration + 1}..."
-                    if condition.use_refinement_agent
-                    else f"Iteration {iteration}: Packaging raw test output for Iteration {iteration + 1}..."
-                ),
-            )
-            feedback = build_feedback_for_condition(
-                condition=condition,
-                task=task,
-                verification=verification,
-                report=report,
-                refinement_agent=(
-                    refinement_agent if condition.use_refinement_agent else None
-                ),
-                report_config=self.config.report,
-                seed=run_seed,
-            )
-            # In verification-guided modes, prioritize files flagged by the knowledge graph
-            # & ranked findings so repair prompts stay focused and under API token limits.
-            if condition.use_structured_report:
-                next_priority: list[str] = []
-                for s in suspects:
-                    if s.file and s.file not in next_priority:
-                        next_priority.append(s.file)
-                for f in report.ranked_findings:
-                    if f.file and f.file not in next_priority:
-                        next_priority.append(f.file)
-                priority_files = next_priority
-            else:
-                priority_files = []
-            fb_file = iter_dir / "feedback_sent_to_code_agent.txt"
-            fb_file.write_text(feedback, encoding="utf-8")
-            (results_dir / f"iteration_{iteration:02d}_feedback.txt").write_text(
-                feedback, encoding="utf-8"
-            )
-            record.feedback_path = str(fb_file)
+                _check_cancelled()
+
+                # 8. Produce & archive exact next-iteration feedback
+                _emit(
+                    "phase_update",
+                    iteration=iteration,
+                    phase="refining_prompt",
+                    message=(
+                        f"Iteration {iteration}: Refinement LLM synthesizing repair prompt for Iteration {iteration + 1}..."
+                        if condition.use_refinement_agent
+                        else f"Iteration {iteration}: Packaging raw test output for Iteration {iteration + 1}..."
+                    ),
+                )
+                feedback = build_feedback_for_condition(
+                    condition=condition,
+                    task=task,
+                    verification=verification,
+                    report=report,
+                    refinement_agent=(
+                        refinement_agent if condition.use_refinement_agent else None
+                    ),
+                    report_config=self.config.report,
+                    seed=run_seed,
+                )
+                _check_cancelled()
+                # In verification-guided modes, prioritize files flagged by the knowledge graph
+                # & ranked findings so repair prompts stay focused and under API token limits.
+                if condition.use_structured_report:
+                    next_priority: list[str] = []
+                    for s in suspects:
+                        if s.file and s.file not in next_priority:
+                            next_priority.append(s.file)
+                    for f in report.ranked_findings:
+                        if f.file and f.file not in next_priority:
+                            next_priority.append(f.file)
+                    priority_files = next_priority
+                else:
+                    priority_files = []
+                fb_file = iter_dir / "feedback_sent_to_code_agent.txt"
+                fb_file.write_text(feedback, encoding="utf-8")
+                (results_dir / f"iteration_{iteration:02d}_feedback.txt").write_text(
+                    feedback, encoding="utf-8"
+                )
+                record.feedback_path = str(fb_file)
+            except RunCancelledError:
+                stop_reason = "stopped_by_user"
+                break
 
         finished_at = datetime.now(timezone.utc)
         final_syntax_n = (

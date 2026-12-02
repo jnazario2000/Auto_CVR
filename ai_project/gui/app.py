@@ -323,6 +323,9 @@ def create_app(
                 ollama_ok = False
 
         has_gh_token = bool(os.environ.get("GITHUB_TOKEN", "").strip())
+        has_gemini_key = bool(
+            (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+        )
         return jsonify(
             {
                 "docker_sandbox_ok": docker_ok,
@@ -330,6 +333,7 @@ def create_app(
                 "ollama_ok": ollama_ok,
                 "ollama_url": ollama_url,
                 "ollama_models": ollama_models,
+                "gemini_key_set": has_gemini_key,
                 "github_remote_url": cfg.git.remote_url,
                 "github_token_set": has_gh_token,
                 "defaults": {
@@ -704,8 +708,13 @@ def create_app(
     def api_continue_run(run_id: str):
         data = request.get_json(force=True, silent=True) or {}
         auto_cont = bool(data.get("auto_continue", False))
+        ignore_plateau = bool(data.get("ignore_plateau", False))
         try:
-            updated = run_manager.continue_run(run_id, auto_continue=auto_cont)
+            updated = run_manager.continue_run(
+                run_id,
+                auto_continue=auto_cont,
+                ignore_plateau=ignore_plateau,
+            )
         except KeyError as exc:
             return jsonify({"error": str(exc)}), 404
         return jsonify({"ok": True, "run": updated})

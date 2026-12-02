@@ -6,53 +6,54 @@ experiment:
   name: "educollab_harness"
   condition: "structured_report" # baseline_raw | structured_report | structured_no_graph
   seeds: [42]
-  iteration_budget: 5
+  iteration_budget: 7
   plateau_patience: 2            # stop after N consecutive iterations without net progress
   plateau_min_delta: 0.001       # minimum improvement in progress score to reset plateau
 
 llm:
-  # Default provider uses the containerized local Ollama server.
+  # Google Gemini API (GEMINI_API_KEY loaded from .env).
   # Supported providers: ollama, openai_compatible, openai, anthropic, google, mock
   code_agent:
-    provider: "openai_compatible"
-    model: "qwen/qwen3.8-27b"
-    base_url: "https://api.groq.com/openai/v1"
-    temperature: 0.2
-    max_tokens: 5500
-    timeout_sec: 240
+    provider: "google"
+    model: "gemini-3.5-flash-lite"
+    base_url: null
+    temperature: 0.4
+    max_tokens: 32768
+    timeout_sec: 300
     max_retries: 5
-    retry_backoff_sec: 5.0
-    repair_prompt_max_chars: 22000
-    extra_params: {}
+    retry_backoff_sec: 4.0
+    repair_prompt_max_chars: 120000
+    extra_params:
+      vertexai: false
 
   refinement_agent:
-    provider: "openai_compatible"
-    model: "openai/gpt-oss-20b"
-    base_url: "https://api.groq.com/openai/v1"
+    provider: "google"
+    model: "gemini-3.5-flash-lite"
+    base_url: null
     temperature: 0.2
-    max_tokens: 3500
-    timeout_sec: 120
+    max_tokens: 16384
+    timeout_sec: 180
     max_retries: 5
-    retry_backoff_sec: 5.0
-    repair_prompt_max_chars: 14000
+    retry_backoff_sec: 4.0
+    repair_prompt_max_chars: 120000
     extra_params:
-      reasoning_effort: "low"
+      vertexai: false
 
   # Optional 3rd unrelated LLM used in the GUI to flesh out sparse user requirements
   # and generate stronger pytest suites before running the code-generation loop.
   # Swap provider/model here (or in the GUI) to use an independent model from
   # OpenAI, Anthropic, Google Gemini, or a separate local Ollama model.
   spec_enhancer:
-    provider: "ollama"
-    model: "qwen2.5-coder:3b"
-    base_url: "http://ollama:11434"
-    temperature: 0.3
-    max_tokens: 4096
+    provider: "google"
+    model: "gemini-3.5-flash-lite"
+    base_url: null
+    temperature: 0.4
+    max_tokens: 16384
     timeout_sec: 180
-    max_retries: 2
-    retry_backoff_sec: 2.0
+    max_retries: 3
+    retry_backoff_sec: 3.0
     extra_params:
-      num_ctx: 12288
+      vertexai: false
 
 gui:
   host: "0.0.0.0"

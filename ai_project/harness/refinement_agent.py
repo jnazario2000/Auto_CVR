@@ -37,6 +37,65 @@ def _load_prompt_sections(template_path: Path) -> dict[str, str]:
     return sections
 
 
+def _build_verbatim_evidence_appendix(
+    report: IterationReport,
+    *,
+    max_tests: int = 10,
+    max_findings: int = 30,
+    max_tb_chars: int = 900,
+) -> str:
+    """Build a lossless deterministic appendix of exact syntax errors, failing test contexts,
+    and file:line static/security findings directly from the structured IterationReport.
+
+    Ensures the Code Generation Agent always sees exact failing assertions, test comments,
+    and line numbers even if the refinement LLM summarizes aggressively.
+    """
+    sections: list[str] = []
+
+    syntax_findings = [f for f in report.ranked_findings if f.category == "syntax"]
+    if syntax_findings:
+        lines = ["### Exact Syntax / Import Errors (Fix First)"]
+        for f in syntax_findings[:max_findings]:
+            loc = f"{f.file}:{f.line}" if f.line else f.file
+            lines.append(f"- `{loc}` [{f.tool} {f.rule}]: {f.message[:max_tb_chars]}")
+        sections.append("\n".join(lines))
+
+    if report.failing_tests:
+        lines = [
+            f"### Exact Failing Tests ({len(report.failing_tests)} failing — Fix Before Static Lint)"
+        ]
+        for tc in report.failing_tests[:max_tests]:
+            summary = (tc.message or "").splitlines()[0].strip() if tc.message else ""
+            lines.append(f"- **`{tc.nodeid}`**: {summary}")
+            if tc.traceback:
+                tb = tc.traceback.strip()
+                if len(tb) > max_tb_chars:
+                    tb = tb[: max_tb_chars - 30].rstrip() + "\n... [traceback trimmed]"
+                lines.append(f"```text\n{tb}\n```")
+        if len(report.failing_tests) > max_tests:
+            lines.append(
+                f"- ... and {len(report.failing_tests) - max_tests} additional failing test(s)."
+            )
+        sections.append("\n".join(lines))
+
+    sec_and_static = [
+        f for f in report.ranked_findings if f.category in ("security", "static")
+    ]
+    if sec_and_static:
+        lines = [
+            f"### Exact Security & Static Findings ({len(sec_and_static)} item(s) — Fix After Functional Tests)"
+        ]
+        for f in sec_and_static[:max_findings]:
+            loc = f"{f.file}:{f.line}" if f.line else f.file
+            first_msg = (f.message or "").splitlines()[0].strip()
+            lines.append(f"- `{loc}` [{f.category} | {f.tool} {f.rule}]: {first_msg}")
+        sections.append("\n".join(lines))
+
+    if not sections:
+        return ""
+    return "## Verbatim Verification Evidence (Authoritative)\n\n" + "\n\n".join(sections)
+
+
 class RefinementAgent:
     """Pure refinement LLM translating structured verification reports into repair prompts."""
 
@@ -123,6 +182,12 @@ class RefinementAgent:
             else:
                 # Never return an empty string to code_agent on iter > 1
                 repair_text = report_md[:4000].strip()
+
+        appendix = _build_verbatim_evidence_appendix(
+            report, max_findings=max_findings
+        )
+        if appendix:
+            repair_text = f"{repair_text}\n\n{appendix}"
 
         return RefinementResult(
             repair_prompt=repair_text,

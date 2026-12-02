@@ -538,3 +538,52 @@ def test_pure_llm_refinement_agent_receives_only_structured_report(tmp_path: Pat
     rec = json.loads(lines[0])
     assert rec["agent_role"] == "refinement_agent"
     assert rec["total_tokens"] > 0
+
+    # Verify report places Failing Tests ahead of Knowledge Graph and Static Findings,
+    # and RefinementAgent appends verbatim failing-test & static evidence losslessly.
+    assert user_msg.index("## 3. Failing Tests & Tracebacks") < user_msg.index(
+        "## 4. Knowledge Graph & Localized Fault Regions"
+    )
+    assert "## Verbatim Verification Evidence (Authoritative)" in res.repair_prompt
+    assert "tests/test_r1.py::test_login" in res.repair_prompt
+    assert "app.py:15" in res.repair_prompt
+
+
+def test_code_agent_avoids_delimiter_collision_and_retries_noop_overwrite(tmp_path: Path):
+    from harness.code_agent import CodeAgent
+
+    seen_prompts: list[str] = []
+    calls = 0
+
+    def mock_noop_then_plan_and_fix(messages: list[LLMMessage], meta: dict) -> str:
+        nonlocal calls
+        calls += 1
+        seen_prompts.append(messages[-1].content)
+        if calls == 1:
+            # Byte-for-byte verbatim copy of existing code (no-op)
+            return "<<<FILE: game.py>>>\nx = 1\n<<<END_FILE>>>\n"
+        assert meta.get("noop_overwrite_retry") is True
+        return (
+            "<<<PLAN>>>\n"
+            "- Fix x in game.py from 1 to 2.\n"
+            "<<<END_PLAN>>>\n"
+            "<<<FILE: game.py>>>\nx = 2\n<<<END_FILE>>>\n"
+        )
+
+    client = LLMClient(
+        ModelConfig(provider="mock", model="mock-coder"),
+        mock_handler=mock_noop_then_plan_and_fix,
+    )
+    agent = CodeAgent(client, PROJECT_ROOT / "harness" / "prompts" / "code_agent.txt")
+    task = TaskSpec(task_id="task_02", name="PacMan", entrypoint="game.py", task_dir=tmp_path)
+    res = agent.generate(
+        task,
+        iteration=2,
+        current_files={"game.py": "x = 1"},
+        feedback="Fix x in game.py to equal 2.",
+        priority_files=["game.py"],
+    )
+    assert calls == 2
+    assert "--- EXISTING FILE (READ-ONLY): game.py ---" in seen_prompts[0]
+    assert "<<<FILE: game.py>>>" not in seen_prompts[0]
+    assert res.files["game.py"] == "x = 2"

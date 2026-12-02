@@ -30,4 +30,6 @@ Refine and repair the existing software to resolve all reported issues while pre
 ## Feedback / Repair Instructions
 {feedback}
 
-Output ONLY the files that need to be created or modified (unchanged files are automatically preserved by the harness) using the exact <<<FILE: path>>> ... <<<END_FILE>>> format. Every emitted file must be complete (no partial snippets, ellipses, or markdown fences inside the delimiters). Do NOT rewrite any existing file that was omitted from "Relevant File Contents" above unless you are fixing a trivial import error in it—preserve omitted files untouched.
+REQUIRED REPAIR WORKFLOW:
+1. First, write a concise `<<<PLAN>>>` ... `<<<END_PLAN>>>` block listing every failing test and error from the feedback above, the exact file/function/constant causing it, and the concrete code edit you will make. Prioritize fixing failing functional tests and syntax/import errors first, then fix remaining type/import/lint errors (never break constructor signatures or passing behavior to silence a type error—prefer widening type annotations like `Optional[...]` over dropping defaults).
+2. Then output ONLY the file(s) you are actually modifying (do NOT re-emit unchanged files—unchanged files are automatically preserved by the harness) using the exact `<<<FILE: path>>> ... <<<END_FILE>>>` format. Every emitted file must be complete (no partial snippets, ellipses, or markdown fences inside the delimiters), and every emitted file MUST contain real edits rather than copying the read-only snapshot unchanged.

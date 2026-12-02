@@ -305,7 +305,7 @@
             <div class="form-row">
               <div class="field">
                 <label for="runBudget">Max Iterations</label>
-                <input id="runBudget" type="number" min="1" max="20" value="5" />
+                <input id="runBudget" type="number" min="1" max="20" value="7" />
               </div>
               <div class="field">
                 <label for="runSeed">Random Seed</label>
@@ -387,10 +387,10 @@
               <pre id="runErrorBox" class="error-box hidden"></pre>
             </div>
 
-            <!-- Interactive Pause-For-Review Banner -->
+            <!-- Interactive Pause-For-Review / Plateau-Override Banner -->
             <div id="pauseBanner" class="pause-banner hidden">
               <div class="pause-banner-text">
-                <h4>Paused Before Next Iteration — Review Newest Version</h4>
+                <h4 id="pauseBannerTitle">Paused Before Next Iteration — Review Newest Version</h4>
                 <p id="pauseBannerMsg">Iteration complete. Inspect the latest software snapshot on GitHub before prompting the code agent again.</p>
                 <div class="github-link-row" id="pauseGithubLinks"></div>
               </div>

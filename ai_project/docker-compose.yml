@@ -2,6 +2,7 @@ services:
   ollama:
     image: ollama/ollama:latest
     container_name: ai_project_ollama
+    profiles: ["bundled-ollama"]
     ports:
       - "11434:11434"
     volumes:
@@ -26,9 +27,8 @@ services:
       dockerfile: Dockerfile
     image: ai-project-harness:latest
     container_name: ai_project_harness
-    depends_on:
-      ollama:
-        condition: service_started
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - .:/workspace
       - ../EmpricalVDCRV:/benchmark:ro
@@ -37,7 +37,7 @@ services:
       - path: .env
         required: false
     environment:
-      - OLLAMA_BASE_URL=http://ollama:11434
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       - SANDBOX_IMAGE=ai-project-sandbox:latest
       - GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-AI Harness Bot}
       - GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-harness@local.invalid}
@@ -51,9 +51,8 @@ services:
       dockerfile: Dockerfile
     image: ai-project-harness:latest
     container_name: ai_project_gui
-    depends_on:
-      ollama:
-        condition: service_started
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     entrypoint: ["python", "-m", "gui.app"]
     ports:
       - "8000:8000"
@@ -65,7 +64,7 @@ services:
       - path: .env
         required: false
     environment:
-      - OLLAMA_BASE_URL=http://ollama:11434
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       - SANDBOX_IMAGE=ai-project-sandbox:latest
       - GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-AI Harness Bot}
       - GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-harness@local.invalid}

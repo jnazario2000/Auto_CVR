@@ -43,6 +43,7 @@ class ActiveRun:
     current_iteration: int = 0
     current_phase: str = "initializing"
     phase_message: str = "Preparing workspace..."
+    pause_reason: str = ""  # "" | "review" | "progress_plateau"
     git_branch: str = ""
     github_repo_url: str = ""
     workspace_dir: str = ""
@@ -63,7 +64,9 @@ class ActiveRun:
             "budget": self.budget,
             "push_to_github": self.push_to_github,
             "pause_between_iterations": self.control.pause_between_iterations,
+            "ignore_plateau": self.control.ignore_plateau,
             "waiting_for_user": self.status == "waiting_for_user",
+            "pause_reason": self.pause_reason,
             "status": self.status,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -174,16 +177,21 @@ class RunManager:
             with active._event_cv:
                 active.events.append(evt)
                 if etype == "run_started":
-                    active.status = "running"
+                    if not active.control.is_cancelled:
+                        active.status = "running"
                     active.git_branch = str(evt.get("git_branch", ""))
                     active.github_repo_url = str(evt.get("github_repo_url", ""))
                 elif etype == "iteration_started":
-                    active.status = "running"
+                    if not active.control.is_cancelled:
+                        active.status = "running"
+                    active.pause_reason = ""
                     active.current_iteration = int(evt.get("iteration", active.current_iteration))
                 elif etype == "phase_update":
-                    active.status = "running"
-                    active.current_phase = str(evt.get("phase", ""))
-                    active.phase_message = str(evt.get("message", ""))
+                    if not active.control.is_cancelled:
+                        active.status = "running"
+                        active.current_phase = str(evt.get("phase", ""))
+                        active.phase_message = str(evt.get("message", ""))
+                    active.pause_reason = ""
                 elif etype == "iteration_completed":
                     rec = dict(evt.get("record") or {})
                     rec["github_links"] = evt.get("github_links") or {}
@@ -197,10 +205,12 @@ class RunManager:
                     )
                 elif etype == "waiting_for_user":
                     active.status = "waiting_for_user"
+                    active.pause_reason = str(evt.get("pause_reason") or "review")
                     active.current_phase = "paused_for_review"
                     active.phase_message = str(evt.get("message", "Waiting for user..."))
                 elif etype == "resumed_by_user":
                     active.status = "running"
+                    active.pause_reason = ""
                     active.current_phase = "resumed"
                     active.phase_message = (
                         f"Resumed — starting Iteration {evt.get('next_iteration')}..."
@@ -208,6 +218,7 @@ class RunManager:
                 elif etype == "run_completed":
                     summary = evt.get("summary") or {}
                     active.summary = summary
+                    active.pause_reason = ""
                     active.workspace_dir = str(summary.get("workspace_dir", ""))
                     active.results_dir = str(summary.get("results_dir", ""))
                     active.finished_at = str(
@@ -332,19 +343,56 @@ class RunManager:
         items.extend(historical)
         return items[:limit]
 
-    def continue_run(self, run_id: str, *, auto_continue: bool = False) -> dict[str, Any]:
+    def continue_run(
+        self,
+        run_id: str,
+        *,
+        auto_continue: bool = False,
+        ignore_plateau: bool = False,
+    ) -> dict[str, Any]:
         active = self.get_active(run_id)
         if active is None:
             raise KeyError(f"Active run '{run_id}' not found.")
-        active.control.resume(auto_continue=auto_continue)
-        return active.to_dict()
+        with active._event_cv:
+            effective_ignore_plateau = ignore_plateau or (
+                auto_continue and active.pause_reason == "progress_plateau"
+            )
+            if active.status == "waiting_for_user":
+                active.status = "running"
+                active.pause_reason = ""
+                active.current_phase = "resumed"
+                active.phase_message = (
+                    f"Resumed — starting Iteration {active.current_iteration + 1}..."
+                )
+            active.control.resume(
+                auto_continue=auto_continue,
+                ignore_plateau=effective_ignore_plateau,
+            )
+            active._event_cv.notify_all()
+            return active.to_dict()
 
     def stop_run(self, run_id: str) -> dict[str, Any]:
         active = self.get_active(run_id)
         if active is None:
             raise KeyError(f"Active run '{run_id}' not found.")
+        with active._event_cv:
+            if active.status not in ("completed", "stopped", "failed"):
+                active.status = "stopping"
+                active.pause_reason = ""
+                active.current_phase = "stopping"
+                active.phase_message = "Stopping run — aborting active LLM/verification step..."
+                active.events.append(
+                    {
+                        "type": "stop_requested",
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "message": active.phase_message,
+                    }
+                )
+            active._event_cv.notify_all()
+            snapshot = active.to_dict()
+        # Invoke cancel() outside _event_cv so abort hooks (e.g. closing active HTTP streams) never deadlock
         active.control.cancel()
-        return active.to_dict()
+        return snapshot
 
     def set_pause_setting(self, run_id: str, *, pause: bool) -> dict[str, Any]:
         active = self.get_active(run_id)

@@ -181,12 +181,28 @@ def render_report_markdown(
         if d.resolved_findings:
             lines.append(f"- **Resolved Findings**: `{len(d.resolved_findings)}`")
 
+    lines.extend(["", "## 3. Failing Tests & Tracebacks"])
+    if report.failing_tests:
+        for tc in report.failing_tests:
+            lines.append(
+                f"### `{tc.nodeid}` [{tc.outcome.upper()}] ({tc.duration_sec:.2f}s)"
+            )
+            if tc.message:
+                first_line = tc.message.splitlines()[0].strip()
+                lines.append(f"- Summary: {first_line}")
+            if tc.traceback:
+                lines.append("```text")
+                lines.append(tc.traceback.strip())
+                lines.append("```")
+    else:
+        lines.append("- None.")
+
     if include_graph:
         gs = report.graph_summary
         lines.extend(
             [
                 "",
-                "## 3. Knowledge Graph & Localized Fault Regions",
+                "## 4. Knowledge Graph & Localized Fault Regions",
                 (
                     f"- Graph indexed: `{gs.files_indexed}` files, `{gs.classes_indexed}` classes, "
                     f"`{gs.functions_indexed}` functions, `{gs.tests_indexed}` tests "
@@ -232,22 +248,6 @@ def render_report_markdown(
                     )
         else:
             lines.append("- No suspect regions localized.")
-
-    lines.extend(["", "## 4. Failing Tests & Tracebacks"])
-    if report.failing_tests:
-        for tc in report.failing_tests:
-            lines.append(
-                f"### `{tc.nodeid}` [{tc.outcome.upper()}] ({tc.duration_sec:.2f}s)"
-            )
-            if tc.message:
-                first_line = tc.message.splitlines()[0].strip()
-                lines.append(f"- Summary: {first_line}")
-            if tc.traceback:
-                lines.append("```text")
-                lines.append(tc.traceback.strip())
-                lines.append("```")
-    else:
-        lines.append("- None.")
 
     lines.extend(["", "## 5. Ranked Findings (Syntax / Security / Static)"])
     non_test_findings = [f for f in report.ranked_findings if f.category != "test"]

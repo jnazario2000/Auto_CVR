@@ -265,17 +265,25 @@ def _format_current_files(
 
     for rel in ordered:
         content = files[rel]
-        entry = f"<<<FILE: {rel}>>>\n{content}\n<<<END_FILE>>>"
+        entry = (
+            f"--- EXISTING FILE (READ-ONLY): {rel} ---\n"
+            f"{content}\n"
+            f"--- END EXISTING FILE: {rel} ---"
+        )
         if used + len(entry) + 2 > effective_budget:
             if included_count == 0:
                 # Always include at least the top suspect file (cleanly trimmed only if gigantic)
-                room = max(800, effective_budget - used - 80)
+                room = max(800, effective_budget - used - 100)
                 truncated = _truncate_at_line_boundary(
                     content,
                     room,
                     "... [truncated to fit token budget]",
                 )
-                trunc_entry = f"<<<FILE: {rel}>>>\n{truncated}\n<<<END_FILE>>>"
+                trunc_entry = (
+                    f"--- EXISTING FILE (READ-ONLY): {rel} ---\n"
+                    f"{truncated}\n"
+                    f"--- END EXISTING FILE: {rel} ---"
+                )
                 blocks.append(trunc_entry)
                 used += len(trunc_entry) + 2
                 included_count += 1
@@ -347,13 +355,17 @@ class CodeAgent:
             template_overhead = len(system_prompt) + len(user_template) + 64
             available = max(4500, total_budget - template_overhead)
 
-            feedback_budget = min(5500, int(available * 0.30))
+            max_fb = 5500 if total_budget <= 25000 else min(24000, int(available * 0.35))
+            feedback_budget = min(
+                max_fb, int(available * (0.30 if total_budget <= 25000 else 0.35))
+            )
             feedback_capped = _truncate_at_line_boundary(
                 effective_feedback,
                 feedback_budget,
                 "... [feedback truncated to fit token budget]",
             )
-            spec_budget = min(3500, int(available * 0.20))
+            max_spec = 3500 if total_budget <= 25000 else min(10000, int(available * 0.20))
+            spec_budget = min(max_spec, int(available * 0.20))
             compact_spec = _build_compact_task_spec(task, max_chars=spec_budget)
             files_budget = max(2500, available - len(compact_spec) - len(feedback_capped))
 
@@ -457,8 +469,43 @@ class CodeAgent:
                 extracted.update(cont_extracted)
                 llm_resp = cont_resp
 
-        # Guard against degenerated/placeholder-stubbed overwrites of previously valid .py files
+        # Guard against no-op repair responses that copy existing files back byte-for-byte unchanged
         prev_map = current_files or {}
+        if iteration > 1 and prev_map and extracted:
+            has_any_change = any(
+                prev_map.get(rel) != body for rel, body in extracted.items()
+            )
+            if not has_any_change:
+                emitted_names = ", ".join(sorted(extracted.keys()))
+                retry_user = (
+                    user_prompt
+                    + f"\n\nCRITICAL RETRY NOTICE: Your previous response copied {emitted_names} "
+                    + "byte-for-byte unchanged with ZERO actual edits. "
+                    + "Do NOT echo unchanged code! First write a concrete `<<<PLAN>>>` ... `<<<END_PLAN>>>` "
+                    + "checklist stating the exact code changes needed to fix the reported issues, "
+                    + "then output ONLY the modified file(s) with those edits applied using "
+                    + "`<<<FILE: path>>> ... <<<END_FILE>>>`."
+                )
+                retry_resp = self.llm.chat(
+                    [
+                        LLMMessage(role="system", content=system_prompt),
+                        LLMMessage(role="user", content=retry_user),
+                    ],
+                    agent_role="code_agent",
+                    iteration=iteration,
+                    seed=seed,
+                    metadata={
+                        "task_id": task.task_id,
+                        "has_feedback": bool(feedback),
+                        "noop_overwrite_retry": True,
+                    },
+                )
+                retry_extracted = extract_files_from_response(retry_resp.content)
+                if retry_extracted:
+                    llm_resp = retry_resp
+                    extracted = retry_extracted
+
+        # Guard against degenerated/placeholder-stubbed overwrites of previously valid .py files
         if iteration > 1 and prev_map and extracted:
             corrupted = {
                 rel: reason
