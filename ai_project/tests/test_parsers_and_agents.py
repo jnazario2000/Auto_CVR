@@ -587,3 +587,100 @@ def test_code_agent_avoids_delimiter_collision_and_retries_noop_overwrite(tmp_pa
     assert "--- EXISTING FILE (READ-ONLY): game.py ---" in seen_prompts[0]
     assert "<<<FILE: game.py>>>" not in seen_prompts[0]
     assert res.files["game.py"] == "x = 2"
+
+
+def test_extract_mentioned_files_avoids_test_filename_substring_and_baseline_includes_all_files():
+    from harness.code_agent import _extract_mentioned_files, _format_current_files
+
+    files = {
+        "ai.py": "def choose_dir():\n    return 'UP'\n",
+        "board.py": "class Board:\n    pass\n",
+        "entities.py": "class Ghost:\n    pass\n",
+        "game.py": "class PacManGame:\n    pass\n",
+    }
+    raw_pytest = (
+        "FAILED tests/test_04_power_pellets_and_frightened_ai.py::test_power\n"
+        "E   where 4 = <game.PacManGame object at 0x1234>.frightened_timer\n"
+    )
+    # Must match game.py (via game.PacManGame), NOT ai.py (substring of test_04_..._ai.py)
+    assert _extract_mentioned_files(raw_pytest, files) == ["game.py"]
+
+    # In baseline mode (priority_files=None), all remaining files are still included within budget
+    rendered = _format_current_files(
+        files,
+        priority_files=None,
+        feedback_text=raw_pytest,
+        max_total_chars=20000,
+    )
+    assert "### Current Project File Contents:" in rendered
+    for rel in files:
+        assert f"--- EXISTING FILE (READ-ONLY): {rel} ---" in rendered
+
+
+def test_extract_files_tolerates_bracket_typos_and_detects_token_truncation(tmp_path: Path):
+    from harness.code_agent import CodeAgent
+    from harness.llm_client import TokenLimitError, classify_token_error
+
+    # 1. Tolerates single closing '>' (`<<<END_FILE>`) and extra '<' (`<<<<<<<END_FILE>>>`)
+    #    without leaving stray '<<<<' inside extracted Python source
+    messy = (
+        "<<<FILE: board.py>>>\n"
+        "def ok():\n"
+        "    return 1\n"
+        "<<<END_FILE>\n"
+        "<<<FILE: game.py>>>\n"
+        "def run():\n"
+        "    return 2\n"
+        "<<<<<<<END_FILE>>>\n"
+    )
+    extracted = extract_files_from_response(messy)
+    assert extracted["board.py"] == "def ok():\n    return 1"
+    assert extracted["game.py"] == "def run():\n    return 2"
+    assert "<<<<" not in extracted["game.py"]
+
+    # 2. classify_token_error distinguishes quota_exhausted vs context_length_exceeded
+    q = classify_token_error(None, "429 RESOURCE_EXHAUSTED: You exceeded your current quota")
+    assert q is not None and q[0] == "quota_exhausted"
+    ctx = classify_token_error(None, "413 Payload Too Large: Request too large for model")
+    assert ctx is not None and ctx[0] == "context_length_exceeded"
+
+    # 3. CodeAgent surfaces clear token warning when output cuts off mid-file (unclosed <<<FILE:)
+    def mock_truncated(messages: list[LLMMessage], meta: dict) -> str:
+        return (
+            "<<<FILE: board.py>>>\n"
+            "x = 1\n"
+            "<<<END_FILE>>>\n"
+            "<<<FILE: game.py>>>\n"
+            "def half_written():\n"
+            "    return 1"
+        )
+
+    client = LLMClient(
+        ModelConfig(provider="mock", model="mock-coder", max_tokens=2048),
+        mock_handler=mock_truncated,
+    )
+    agent = CodeAgent(client, PROJECT_ROOT / "harness" / "prompts" / "code_agent.txt")
+    task = TaskSpec(task_id="task_02", name="PacMan", entrypoint="game.py", task_dir=tmp_path)
+    res = agent.generate(task, iteration=2, current_files={"board.py": "x = 0"}, feedback="fix")
+    assert res.truncated_by_tokens is True
+    assert any("unclosed file block" in w.lower() or "output tokens" in w.lower() for w in res.token_warnings)
+
+    # 4. LLMClient raises TokenLimitError when provider returns 429 quota exhaustion
+    import httpx
+
+    def mock_429(messages: list[LLMMessage], meta: dict) -> str:
+        req = httpx.Request("POST", "https://example.invalid/v1/chat")
+        resp = httpx.Response(429, request=req, text='{"error":"RESOURCE_EXHAUSTED quota exceeded"}')
+        raise httpx.HTTPStatusError("429 Too Many Requests", request=req, response=resp)
+
+    client_429 = LLMClient(
+        ModelConfig(provider="mock", model="mock-coder", max_retries=0),
+        mock_handler=mock_429,
+    )
+    try:
+        client_429.chat([LLMMessage(role="user", content="hi")], agent_role="code_agent", iteration=2)
+        raise AssertionError("Expected TokenLimitError")
+    except TokenLimitError as exc:
+        assert exc.kind == "quota_exhausted"
+        assert exc.iteration == 2
+        assert "Quota Exhausted" in exc.user_title

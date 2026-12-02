@@ -5,7 +5,7 @@ calls LLMClient, and extracts multi-file software artifacts from the response.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from harness.llm_client import LLMClient, LLMMessage, LLMResponse
@@ -14,10 +14,15 @@ from harness.task_loader import TaskSpec
 SECTION_RE = re.compile(r"^===\s*([A-Z0-9_]+)\s*===\s*$", re.MULTILINE)
 
 # Primary format: <<<FILE: relative/path.py>>> ... <<<END_FILE>>>
+# Tolerates occasional LLM bracket typos like `<<<END_FILE>` or `<<<<<<<END_FILE>>>`
+# while using a negative lookbehind `(?<!<)` so extra `<` characters are never left inside code.
 PRIMARY_FILE_RE = re.compile(
-    r"<<<FILE:\s*(?P<path>[^>\r\n]+?)>>>\s*\r?\n(?P<content>.*?)\r?\n?<<<END_FILE>>>",
+    r"(?<!<)<{2,}\s*FILE:\s*(?P<path>[^>\r\n]+?)\s*>{1,}\s*\r?\n"
+    r"(?P<content>.*?)\r?\n?(?<!<)<{2,}\s*END_FILE\s*>{1,}",
     re.DOTALL,
 )
+OPEN_FILE_MARKER_RE = re.compile(r"(?<!<)<{2,}\s*FILE:\s*[^>\r\n]+?\s*>{1,}")
+CLOSE_FILE_MARKER_RE = re.compile(r"(?<!<)<{2,}\s*END_FILE\s*>{1,}")
 
 # Fallback 1: Heading or bold filename right before a fenced code block
 HEADING_FENCE_RE = re.compile(
@@ -40,6 +45,37 @@ class CodeGenerationResult:
     extracted_paths: list[str]
     raw_response: str
     llm_response: LLMResponse
+    truncated_by_tokens: bool = False
+    token_warnings: list[str] = field(default_factory=list)
+
+
+def _check_output_truncation(resp: LLMResponse, *, context_label: str) -> str | None:
+    """Detect when a CodeAgent response was cut short by output token limits."""
+    opened = len(OPEN_FILE_MARKER_RE.findall(resp.content or ""))
+    closed = len(CLOSE_FILE_MARKER_RE.findall(resp.content or ""))
+    has_unclosed_file = opened > closed
+    max_tok = resp.max_tokens_configured or 0
+    if resp.truncated_by_tokens:
+        limit_str = f"/{max_tok:,}" if max_tok else ""
+        fr_str = f" (finish_reason={resp.finish_reason})" if resp.finish_reason else ""
+        return (
+            f"Code Agent ({resp.model}) ran out of output tokens during {context_label}: "
+            f"used {resp.completion_tokens:,}{limit_str} completion tokens{fr_str}"
+            + (
+                f" and cut off mid-file ({opened} opened vs {closed} closed file blocks)."
+                if has_unclosed_file
+                else "; response was truncated before finishing."
+            )
+            + " Increase `llm.code_agent.max_tokens` in `config.yaml` or switch to a model with a larger output limit."
+        )
+    if has_unclosed_file:
+        limit_str = f"/{max_tok:,}" if max_tok else ""
+        return (
+            f"Code Agent ({resp.model}) response ended with an unclosed file block during {context_label} "
+            f"({opened} opened vs {closed} closed; {resp.completion_tokens:,}{limit_str} output tokens) — "
+            "the model likely ran out of output tokens before closing `<<<END_FILE>>>`."
+        )
+    return None
 
 
 def _load_prompt_sections(template_path: Path) -> dict[str, str]:
@@ -178,13 +214,13 @@ def _extract_mentioned_files(text: str, existing_files: dict[str, str]) -> list[
     hits: list[tuple[int, str]] = []
     for rel in sorted(existing_files.keys()):
         positions: list[int] = []
-        pos_rel = text.find(rel)
-        if pos_rel >= 0:
-            positions.append(pos_rel)
+        m_rel = re.search(rf"(?<![A-Za-z0-9_/.-]){re.escape(rel)}(?![A-Za-z0-9_.-])", text)
+        if m_rel:
+            positions.append(m_rel.start())
         name = Path(rel).name
-        pos_name = text.find(name)
-        if pos_name >= 0:
-            positions.append(pos_name)
+        m_name = re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(name)}(?![A-Za-z0-9_.-])", text)
+        if m_name:
+            positions.append(m_name.start())
         if rel.endswith(".py"):
             stem = Path(rel).stem
             if len(stem) >= 2 and stem != "__init__":
@@ -249,14 +285,22 @@ def _format_current_files(
         _add(rel)
     for rel in priority_files or []:
         _add(rel)
-    if not ordered:
+    # When no verification-guided priority_files are supplied (e.g. baseline_raw mode),
+    # include remaining workspace files after any mentioned files so the baseline agent
+    # can inspect its full project within budget rather than being blinded to files not
+    # named in a raw pytest assertion line.
+    if not ordered or not priority_files:
         for common in ("game.py", "app.py", "main.py", "db.py", "repos/schema.py"):
             _add(common)
         for rel in sorted(files.keys()):
             _add(rel)
 
     # 3. Include complete contents of top priority files strictly within max_total_chars
-    header = "### Relevant File Contents (prioritized by verification findings):"
+    header = (
+        "### Relevant File Contents (prioritized by verification findings):"
+        if priority_files
+        else "### Current Project File Contents:"
+    )
     blocks: list[str] = [manifest_block, "", header]
     omitted_reserve = 160
     effective_budget = max(1200, max_total_chars - omitted_reserve)
@@ -380,6 +424,17 @@ class CodeAgent:
                 feedback=feedback_capped,
             )
 
+        token_warnings: list[str] = []
+        truncated_any = False
+
+        def _note_truncation(resp: LLMResponse, label: str) -> None:
+            nonlocal truncated_any
+            warn = _check_output_truncation(resp, context_label=label)
+            if warn:
+                truncated_any = True
+                if warn not in token_warnings:
+                    token_warnings.append(warn)
+
         messages = [
             LLMMessage(role="system", content=system_prompt),
             LLMMessage(role="user", content=user_prompt),
@@ -391,6 +446,7 @@ class CodeAgent:
             seed=seed,
             metadata={"task_id": task.task_id, "has_feedback": bool(feedback)},
         )
+        _note_truncation(llm_resp, f"Iteration {iteration} generation")
 
         extracted = extract_files_from_response(llm_resp.content)
 
@@ -417,6 +473,7 @@ class CodeAgent:
                     "empty_extraction_retry": True,
                 },
             )
+            _note_truncation(retry_resp, f"Iteration {iteration} empty-extraction retry")
             retry_extracted = extract_files_from_response(retry_resp.content)
             if retry_extracted:
                 llm_resp = retry_resp
@@ -464,6 +521,7 @@ class CodeAgent:
                     "missing_entrypoint_continuation": True,
                 },
             )
+            _note_truncation(cont_resp, f"Iteration {iteration} entrypoint continuation")
             cont_extracted = extract_files_from_response(cont_resp.content)
             if cont_extracted:
                 extracted.update(cont_extracted)
@@ -500,6 +558,7 @@ class CodeAgent:
                         "noop_overwrite_retry": True,
                     },
                 )
+                _note_truncation(retry_resp, f"Iteration {iteration} no-op retry")
                 retry_extracted = extract_files_from_response(retry_resp.content)
                 if retry_extracted:
                     llm_resp = retry_resp
@@ -542,6 +601,7 @@ class CodeAgent:
                         "corrupted_files": sorted(corrupted.keys()),
                     },
                 )
+                _note_truncation(retry_resp, f"Iteration {iteration} corruption recovery retry")
                 retry_extracted = extract_files_from_response(retry_resp.content)
                 llm_resp = retry_resp
                 extracted = dict(valid_first)
@@ -558,4 +618,6 @@ class CodeAgent:
             extracted_paths=sorted(extracted.keys()),
             raw_response=llm_resp.content,
             llm_response=llm_resp,
+            truncated_by_tokens=truncated_any,
+            token_warnings=token_warnings,
         )

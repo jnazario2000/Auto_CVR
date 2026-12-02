@@ -33,6 +33,9 @@ class LLMResponse:
     total_tokens: int
     latency_sec: float
     raw_metadata: dict[str, Any] = field(default_factory=dict)
+    finish_reason: str = ""
+    truncated_by_tokens: bool = False
+    max_tokens_configured: int = 0
 
 
 def _estimate_tokens(text: str) -> int:
@@ -55,6 +58,106 @@ def _format_llm_exception(exc: Exception) -> str:
             return f"HTTPStatusError ({status}): {body_one_line}"
         return f"HTTPStatusError ({status}): {exc}"
     return f"{type(exc).__name__}: {exc}"
+
+
+def _extract_status_code(exc: Exception | None) -> int | None:
+    if exc is None:
+        return None
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int):
+            return val
+    return None
+
+
+def classify_token_error(
+    exc: Exception | None,
+    err_text: str = "",
+) -> tuple[str, str, str] | None:
+    """Classify an LLM exception as a token/quota failure when applicable.
+
+    Returns ``(kind, user_title, user_advice)`` or ``None`` if not a token/quota error.
+    """
+    status = _extract_status_code(exc)
+    haystack = f"{err_text} {exc or ''}".lower()
+
+    context_markers = (
+        "context_length_exceeded",
+        "maximum context length",
+        "context length",
+        "context window",
+        "prompt is too long",
+        "input token",
+        "token count exceeds",
+        "exceeds the maximum number of tokens",
+        "request too large",
+        "payload too large",
+        "too many tokens",
+        "max_prompt_tokens",
+    )
+    if status == 413 or any(m in haystack for m in context_markers):
+        return (
+            "context_length_exceeded",
+            "Prompt Exceeded Model Context Token Limit",
+            "The prompt (requirements + workspace files + feedback) exceeded this model's "
+            "input token limit. Lower `repair_prompt_max_chars` in `config.yaml`, increase "
+            "`extra_params.num_ctx` (for Ollama), or switch to a larger-context model.",
+        )
+
+    quota_markers = (
+        "resource_exhausted",
+        "insufficient_quota",
+        "quota exceeded",
+        "exceeded your current quota",
+        "rate_limit",
+        "rate limit",
+        "too many requests",
+        "tokens per minute",
+        "tokens per day",
+        "token limit",
+        "credit balance",
+        "out of credits",
+        "billing",
+    )
+    if status == 429 or any(m in haystack for m in quota_markers):
+        return (
+            "quota_exhausted",
+            "Model Ran Out of API Tokens / Quota Exhausted",
+            "The LLM provider rejected the request because your token quota, credits, or "
+            "rate limit was exhausted. Wait for the quota window to reset, swap to another "
+            "model in `config.yaml` (or local Ollama), or update your API key in `.env` "
+            "and recreate the GUI container (`docker compose up -d --force-recreate gui`).",
+        )
+    return None
+
+
+class TokenLimitError(RuntimeError):
+    """Raised when an LLM call fails due to exhausted API token quota or context limits."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str,
+        provider: str,
+        model: str,
+        agent_role: str,
+        iteration: int,
+        user_title: str,
+        user_advice: str,
+        raw_error: str,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.provider = provider
+        self.model = model
+        self.agent_role = agent_role
+        self.iteration = iteration
+        self.user_title = user_title
+        self.user_advice = user_advice
+        self.raw_error = raw_error
 
 
 class RunCancelledError(Exception):
@@ -179,10 +282,28 @@ class LLMClient:
                             sleep_sec = max(sleep_sec, 15.0)
                     self._sleep_interruptible(sleep_sec)
 
+        err_detail = _format_llm_exception(last_exc) if last_exc is not None else "unknown error"
+        classified = classify_token_error(last_exc, err_detail)
+        if classified is not None:
+            kind, title, advice = classified
+            raise TokenLimitError(
+                f"{title} (agent={agent_role}, iter={iteration}, "
+                f"provider={self.config.provider}, model={self.config.model}): "
+                f"{advice} [Raw error: {err_detail}]",
+                kind=kind,
+                provider=self.config.provider,
+                model=self.config.model,
+                agent_role=agent_role,
+                iteration=iteration,
+                user_title=title,
+                user_advice=advice,
+                raw_error=err_detail,
+            ) from last_exc
+
         raise RuntimeError(
             f"LLM call failed after {attempts} attempts "
             f"(provider={self.config.provider}, model={self.config.model}): "
-            f"{_format_llm_exception(last_exc) if last_exc is not None else 'unknown error'}"
+            f"{err_detail}"
         ) from last_exc
 
     def get_usage_summary(self) -> dict[str, Any]:
@@ -282,6 +403,10 @@ class LLMClient:
         completion_tokens = int(
             final_chunk.get("eval_count") or _estimate_tokens(content)
         )
+        done_reason = str(final_chunk.get("done_reason") or "")
+        truncated = done_reason.lower() == "length" or (
+            self.config.max_tokens > 0 and completion_tokens >= self.config.max_tokens
+        )
         return LLMResponse(
             content=content,
             provider="ollama",
@@ -290,7 +415,10 @@ class LLMClient:
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
             latency_sec=0.0,
-            raw_metadata={"done_reason": final_chunk.get("done_reason")},
+            raw_metadata={"done_reason": done_reason},
+            finish_reason=done_reason,
+            truncated_by_tokens=truncated,
+            max_tokens_configured=self.config.max_tokens,
         )
 
     def _call_openai_compatible(
@@ -335,6 +463,8 @@ class LLMClient:
             or _estimate_tokens("\n".join(m.content for m in messages))
         )
         completion_tokens = int(usage.get("completion_tokens") or _estimate_tokens(content))
+        finish_reason = str(data["choices"][0].get("finish_reason") or "")
+        truncated = finish_reason.lower() in ("length", "max_tokens")
         return LLMResponse(
             content=content,
             provider="openai_compatible",
@@ -343,7 +473,10 @@ class LLMClient:
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
             latency_sec=0.0,
-            raw_metadata={"finish_reason": data["choices"][0].get("finish_reason")},
+            raw_metadata={"finish_reason": finish_reason},
+            finish_reason=finish_reason,
+            truncated_by_tokens=truncated,
+            max_tokens_configured=self.config.max_tokens,
         )
 
     def _call_openai(self, messages: list[LLMMessage], *, seed: int | None) -> LLMResponse:
@@ -377,6 +510,8 @@ class LLMClient:
         completion_tokens = int(
             getattr(usage, "completion_tokens", 0) or _estimate_tokens(content)
         )
+        finish_reason = str(resp.choices[0].finish_reason or "")
+        truncated = finish_reason.lower() in ("length", "max_tokens")
         return LLMResponse(
             content=content,
             provider="openai",
@@ -385,7 +520,10 @@ class LLMClient:
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
             latency_sec=0.0,
-            raw_metadata={"finish_reason": resp.choices[0].finish_reason},
+            raw_metadata={"finish_reason": finish_reason},
+            finish_reason=finish_reason,
+            truncated_by_tokens=truncated,
+            max_tokens_configured=self.config.max_tokens,
         )
 
     def _call_anthropic(self, messages: list[LLMMessage]) -> LLMResponse:
@@ -418,6 +556,8 @@ class LLMClient:
         )
         prompt_tokens = int(getattr(resp.usage, "input_tokens", 0) or _estimate_tokens("\n".join(m.content for m in messages)))
         completion_tokens = int(getattr(resp.usage, "output_tokens", 0) or _estimate_tokens(content))
+        stop_reason = str(resp.stop_reason or "")
+        truncated = stop_reason.lower() == "max_tokens"
         return LLMResponse(
             content=content,
             provider="anthropic",
@@ -426,7 +566,10 @@ class LLMClient:
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
             latency_sec=0.0,
-            raw_metadata={"stop_reason": resp.stop_reason},
+            raw_metadata={"stop_reason": stop_reason},
+            finish_reason=stop_reason,
+            truncated_by_tokens=truncated,
+            max_tokens_configured=self.config.max_tokens,
         )
 
     def _call_google(self, messages: list[LLMMessage]) -> LLMResponse:
@@ -454,6 +597,7 @@ class LLMClient:
 
         chunks: list[str] = []
         usage = None
+        finish_reason = ""
         close_hook = getattr(client, "close", None)
         if self.register_cancel_hook is not None and callable(close_hook):
             self.register_cancel_hook(close_hook)
@@ -471,6 +615,11 @@ class LLMClient:
                 chunk_usage = getattr(chunk, "usage_metadata", None)
                 if chunk_usage is not None:
                     usage = chunk_usage
+                cands = getattr(chunk, "candidates", None) or []
+                if cands:
+                    fr = getattr(cands[0], "finish_reason", None)
+                    if fr is not None:
+                        finish_reason = str(getattr(fr, "name", fr))
         finally:
             if self.unregister_cancel_hook is not None and callable(close_hook):
                 self.unregister_cancel_hook(close_hook)
@@ -488,6 +637,9 @@ class LLMClient:
         completion_tokens = int(
             getattr(usage, "candidates_token_count", 0) or _estimate_tokens(content)
         )
+        truncated = "MAX_TOKENS" in finish_reason.upper() or (
+            self.config.max_tokens > 0 and completion_tokens >= self.config.max_tokens
+        )
         return LLMResponse(
             content=content,
             provider="google",
@@ -496,6 +648,10 @@ class LLMClient:
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
             latency_sec=0.0,
+            raw_metadata={"finish_reason": finish_reason},
+            finish_reason=finish_reason,
+            truncated_by_tokens=truncated,
+            max_tokens_configured=self.config.max_tokens,
         )
 
     def _call_mock(
@@ -546,6 +702,8 @@ class LLMClient:
             "prompt_tokens": response.prompt_tokens if response else 0,
             "completion_tokens": response.completion_tokens if response else 0,
             "total_tokens": response.total_tokens if response else 0,
+            "finish_reason": response.finish_reason if response else "",
+            "truncated_by_tokens": response.truncated_by_tokens if response else False,
             "latency_sec": response.latency_sec if response else (latency_sec or 0.0),
             "error": error,
             "metadata": metadata,

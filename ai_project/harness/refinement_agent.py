@@ -8,7 +8,7 @@ By architectural contract, it NEVER inspects raw source code unprompted or judge
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from harness.llm_client import LLMClient, LLMMessage, LLMResponse
@@ -24,6 +24,8 @@ class RefinementResult:
     repair_prompt: str
     report_markdown: str
     llm_response: LLMResponse
+    truncated_by_tokens: bool = False
+    token_warnings: list[str] = field(default_factory=list)
 
 
 def _load_prompt_sections(template_path: Path) -> dict[str, str]:
@@ -152,6 +154,25 @@ class RefinementAgent:
                 "findings_count": len(report.ranked_findings),
             },
         )
+        token_warnings: list[str] = []
+        truncated_any = False
+
+        def _record_trunc(resp: LLMResponse, label: str) -> None:
+            nonlocal truncated_any
+            if resp.truncated_by_tokens:
+                truncated_any = True
+                limit_str = (
+                    f"/{resp.max_tokens_configured:,}" if resp.max_tokens_configured else ""
+                )
+                fr_str = f" (finish_reason={resp.finish_reason})" if resp.finish_reason else ""
+                token_warnings.append(
+                    f"Refinement Agent ({resp.model}) ran out of output tokens during {label}: "
+                    f"used {resp.completion_tokens:,}{limit_str} tokens{fr_str}. "
+                    "Increase `llm.refinement_agent.max_tokens` in `config.yaml`."
+                )
+
+        _record_trunc(llm_resp, f"Iteration {report.iteration} refinement")
+
         repair_text = llm_resp.content.strip()
         # Guard against reasoning models exhausting max_tokens on thinking and returning empty text
         if not repair_text:
@@ -176,11 +197,17 @@ class RefinementAgent:
                     "empty_refinement_retry": True,
                 },
             )
+            _record_trunc(retry_resp, f"Iteration {report.iteration} refinement retry")
             if retry_resp.content.strip():
                 llm_resp = retry_resp
                 repair_text = retry_resp.content.strip()
             else:
                 # Never return an empty string to code_agent on iter > 1
+                truncated_any = True
+                token_warnings.append(
+                    f"Refinement Agent ({llm_resp.model}) returned empty output twice (likely "
+                    "exhausted `max_tokens` during reasoning) — fell back to raw report excerpt."
+                )
                 repair_text = report_md[:4000].strip()
 
         appendix = _build_verbatim_evidence_appendix(
@@ -193,4 +220,6 @@ class RefinementAgent:
             repair_prompt=repair_text,
             report_markdown=report_md,
             llm_response=llm_resp,
+            truncated_by_tokens=truncated_any,
+            token_warnings=token_warnings,
         )

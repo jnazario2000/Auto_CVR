@@ -281,8 +281,9 @@
       <div class="panel-header">
         <div>
           <h2>Step 3: Run Generation Loop &amp; Inspect Every Iteration</h2>
-          <p class="hint">Watch each iteration live, open the newest version directly on GitHub after every iteration, and choose whether to pause for review before prompting the code agent again or run continuously.</p>
+          <p class="hint">Watch each iteration live, open the newest version directly on GitHub after every iteration, and compare runs with vs. without the verification pipeline side by side.</p>
         </div>
+        <button class="btn btn-secondary" id="btnToggleCompare" type="button">Compare Two Runs (With vs. Without Pipeline)</button>
       </div>
 
       <div class="grid-run">
@@ -298,9 +299,10 @@
               <label for="runConditionSelect">Verification Mode</label>
               <select id="runConditionSelect">
                 <option value="structured_report">With Verification Pipeline (Full Proposed System)</option>
-                <option value="baseline_raw">Without Verification Pipeline (Raw Baseline)</option>
+                <option value="baseline_raw">Without Verification Pipeline (Raw Tests Only — No Report / No Refinement)</option>
                 <option value="structured_no_graph">With Verification Pipeline (No Graph Ablation)</option>
               </select>
+              <div id="conditionInfoBox" class="condition-info"></div>
             </div>
             <div class="form-row">
               <div class="field">
@@ -349,11 +351,34 @@
           </div>
         </div>
 
-        <!-- Right column: Live Phase Tracker, Pause Banner & Iteration Cards -->
+        <!-- Right column: Run Comparison, Live Phase Tracker, Pause Banner & Iteration Cards -->
         <div class="run-main">
+          <!-- Side-by-Side Run Comparison Panel -->
+          <div id="compareRunsCard" class="card compare-card hidden">
+            <div class="card-head-row">
+              <h3>Compare Runs: With vs. Without Verification Pipeline</h3>
+              <button class="btn btn-sm btn-secondary" id="btnCloseCompare" type="button">Hide</button>
+            </div>
+            <p class="hint">Select any two completed runs to compare test reliability, full 4-stage pass rate, remaining static/security findings, coverage, regressions, and token cost side by side.</p>
+            <div class="compare-controls">
+              <div class="field">
+                <label for="compareRunA">Run A (e.g. With Pipeline)</label>
+                <select id="compareRunA"></select>
+              </div>
+              <div class="field">
+                <label for="compareRunB">Run B (e.g. Without Pipeline)</label>
+                <select id="compareRunB"></select>
+              </div>
+              <div class="compare-btn-wrap">
+                <button class="btn btn-primary" id="btnRunCompare" type="button">Compare</button>
+              </div>
+            </div>
+            <div id="compareResult" class="compare-result"></div>
+          </div>
+
           <div id="runEmptyState" class="card empty-hero">
             <h3>Ready to generate and verify software</h3>
-            <p>Choose a task on the left (such as <code>task_01</code> EduCollab or your newly created task) and click <strong>Start Code Generation Loop</strong>. Every iteration will appear here with test results, fault localization, and direct GitHub links.</p>
+            <p>Choose a task and verification mode on the left (e.g. <strong>With Verification Pipeline</strong> or <strong>Without Verification Pipeline</strong>) and click <strong>Start Code Generation Loop</strong>. Every iteration will appear here with test results, exact feedback sent to the coding agent, and direct GitHub links.</p>
           </div>
 
           <div id="activeRunView" class="hidden">
@@ -361,7 +386,10 @@
             <div class="card status-card">
               <div class="run-title-row">
                 <div>
-                  <span class="pill" id="runStatusPill">STARTING</span>
+                  <div class="btn-group">
+                    <span class="pill" id="runStatusPill">STARTING</span>
+                    <span class="pill pill-muted" id="runModePill">MODE</span>
+                  </div>
                   <h3 id="runHeaderTitle">Run</h3>
                   <div class="run-meta-line" id="runMetaLine"></div>
                 </div>
@@ -384,6 +412,7 @@
               </div>
 
               <div class="phase-message" id="phaseMessage">Initializing...</div>
+              <div id="tokenAlertBox" class="token-alert hidden"></div>
               <pre id="runErrorBox" class="error-box hidden"></pre>
             </div>
 

@@ -654,6 +654,20 @@ def create_app(
     def api_list_runs():
         return jsonify({"runs": run_manager.list_runs()})
 
+    @app.get("/api/runs/compare")
+    def api_compare_runs():
+        run_a = str(request.args.get("run_a") or "").strip()
+        run_b = str(request.args.get("run_b") or "").strip()
+        if not run_a or not run_b:
+            return jsonify({"error": "Query parameters 'run_a' and 'run_b' are required."}), 400
+        try:
+            comparison = run_manager.compare_runs(run_a, run_b)
+        except KeyError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"ok": True, **comparison})
+
     @app.get("/api/runs/<run_id>")
     def api_get_run(run_id: str):
         data = run_manager.get_run(run_id)

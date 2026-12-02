@@ -42,6 +42,7 @@ inside each run directory (`summary.json` and `llm_calls.jsonl`):
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from statistics import mean
@@ -370,15 +371,21 @@ def discover_run_dirs(root_dir: Path) -> list[Path]:
 
     Supports both flat `results/<run_id>/summary.json` and organized
     `results/experiments/<exp_id>/runs/<task_id>/<condition_seed>/summary.json`.
+    Uses `os.walk` with in-place directory pruning so `workspaces/` and `.git/`
+    subtrees are never traversed.
     """
     if not root_dir.exists():
         return []
+    skip_dirs = {"workspaces", ".git", "__pycache__", "iterations", "plots", "tables"}
     found: list[Path] = []
-    for summary_file in sorted(root_dir.rglob("summary.json")):
-        # Avoid picking up anything inside a Git workspace checkout
-        if "workspaces" in summary_file.parts:
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        if "summary.json" in filenames:
+            found.append(Path(dirpath))
+            # A run directory cannot contain nested run directories
+            dirnames[:] = []
             continue
-        found.append(summary_file.parent)
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+    found.sort()
     return found
 
 

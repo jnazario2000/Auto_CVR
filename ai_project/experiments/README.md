@@ -61,34 +61,34 @@ results/experiments/<experiment_id>/
 
 ## Running the Experiment (100% Inside Docker)
 
-Make sure Ollama is running (with GPU override if using your RTX 3050):
+Ensure your active LLM provider is configured in `config.yaml` and `.env` (see the root `README.md` for Google Gemini, host Ollama, OpenAI, Anthropic, and OpenAI-compatible setup).
+
+### 1. Run a Paired Experiment (`with_verification` -> `without_verification`)
 
 ```powershell
 cd ai_project
-docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d ollama
-```
+# Pac-Man benchmark (task_02):
+docker compose run --rm harness experiment --tasks task_02 --seeds 42 --budget 7
 
-### 1. Run the Default EduCollab Paired Experiment (`with_verification` -> `without_verification`)
-
-```powershell
-docker compose run --rm --no-deps harness experiment --tasks task_01
+# EduCollab benchmark (task_01):
+docker compose run --rm harness experiment --tasks task_01 --seeds 42 --budget 7
 ```
 
 ### 2. Multi-Seed Experiment (Recommended for Report Statistics)
 
 ```powershell
-docker compose run --rm --no-deps harness experiment `
-    --tasks task_01 `
+docker compose run --rm harness experiment `
+    --tasks task_02 `
     --conditions with_verification without_verification `
-    --seeds 42 123 7 `
-    --budget 5
+    --seeds 42 43 44 `
+    --budget 7
 ```
 
-*(Add `--no-push` if you want local Git commits only without pushing branches to GitHub.)*
+*(Add `--no-push` if you want local Git commits only without pushing branches to GitHub. You can also run both conditions interactively and compare them side by side in the Web GUI at `http://localhost:8000` using **Step 3 -> Compare Two Runs**.)*
 
 ### 3. Re-Run Analysis / Regenerate Tables & Plots on an Existing Experiment
 
 ```powershell
-docker compose run --rm --no-deps --entrypoint python harness `
+docker compose run --rm --entrypoint python harness `
     -m experiments.analyze --experiment-dir results/experiments/<experiment_id>
 ```

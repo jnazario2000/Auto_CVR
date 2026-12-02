@@ -30,7 +30,7 @@ from harness.code_agent import CodeAgent
 from harness.config import HarnessConfig
 from harness.graph.builder import build_knowledge_graph
 from harness.graph.localizer import localize_faults
-from harness.llm_client import LLMClient, LLMMessage, RunCancelledError
+from harness.llm_client import LLMClient, LLMMessage, RunCancelledError, TokenLimitError
 from harness.refinement_agent import RefinementAgent
 from harness.report.generator import generate_report, render_report_markdown
 from harness.report.schema import (
@@ -350,6 +350,7 @@ class LoopController:
         iteration_records: list[IterationRecord] = []
         last_report: IterationReport | None = None
         last_functional_ok = False
+        fatal_token_error: TokenLimitError | None = None
 
         def _check_cancelled() -> None:
             if iteration_control is not None and iteration_control.is_cancelled:
@@ -373,7 +374,11 @@ class LoopController:
                     message=(
                         f"Iteration {iteration}: Code Generation Agent building initial software..."
                         if iteration == 1
-                        else f"Iteration {iteration}: Code Generation Agent applying repair instructions..."
+                        else (
+                            f"Iteration {iteration}: Code Generation Agent applying repair instructions..."
+                            if condition.use_refinement_agent
+                            else f"Iteration {iteration}: Code Generation Agent repairing from raw test failures (no report/refinement)..."
+                        )
                     ),
                 )
                 gen_result = code_agent.generate(
@@ -400,7 +405,11 @@ class LoopController:
                     "phase_update",
                     iteration=iteration,
                     phase="verifying",
-                    message=f"Iteration {iteration}: Running Docker sandbox verification (syntax, Ruff/mypy, pytest, Bandit)...",
+                    message=(
+                        f"Iteration {iteration}: Running Docker sandbox verification (syntax, Ruff/mypy, pytest, Bandit)..."
+                        if condition.use_structured_report
+                        else f"Iteration {iteration}: Running pytest in Docker sandbox (post-hoc static/security checks recorded for evaluation only — NOT shown to code agent)..."
+                    ),
                 )
                 verification = pipeline.run(workspace.repo_dir, task)
                 _check_cancelled()
@@ -431,7 +440,11 @@ class LoopController:
                     "phase_update",
                     iteration=iteration,
                     phase="generating_report",
-                    message=f"Iteration {iteration}: Compiling structured verification report and iteration diff...",
+                    message=(
+                        f"Iteration {iteration}: Compiling structured verification report and iteration diff..."
+                        if condition.use_structured_report
+                        else f"Iteration {iteration}: Recording post-hoc evaluation metrics (NOT shown to code agent)..."
+                    ),
                 )
                 report = generate_report(
                     task_id=task.task_id,
@@ -587,6 +600,11 @@ class LoopController:
                     report_json_path=str(repo_report_paths.get("json", iter_json_path)),
                     report_md_path=str(repo_report_paths.get("markdown", iter_md_path)),
                     feedback_path="",
+                    token_limit_hit=bool(gen_result.truncated_by_tokens),
+                    token_limit_warnings=list(gen_result.token_warnings),
+                    code_finish_reason=gen_result.llm_response.finish_reason,
+                    code_prompt_tokens=gen_result.llm_response.prompt_tokens,
+                    code_completion_tokens=gen_result.llm_response.completion_tokens,
                 )
                 iteration_records.append(record)
                 last_report = report
@@ -602,6 +620,8 @@ class LoopController:
                     suspect_regions=[s.model_dump(mode="json") for s in suspects[:5]],
                     will_stop=will_stop,
                     stop_reason=stop_reason if will_stop else "",
+                    token_limit_hit=record.token_limit_hit,
+                    token_limit_warnings=record.token_limit_warnings,
                 )
 
                 if will_stop:
@@ -667,6 +687,7 @@ class LoopController:
                         else f"Iteration {iteration}: Packaging raw test output for Iteration {iteration + 1}..."
                     ),
                 )
+                refinement_warnings: list[str] = []
                 feedback = build_feedback_for_condition(
                     condition=condition,
                     task=task,
@@ -677,8 +698,12 @@ class LoopController:
                     ),
                     report_config=self.config.report,
                     seed=run_seed,
+                    warnings_out=refinement_warnings,
                 )
                 _check_cancelled()
+                if refinement_warnings:
+                    record.token_limit_hit = True
+                    record.token_limit_warnings.extend(refinement_warnings)
                 # In verification-guided modes, prioritize files flagged by the knowledge graph
                 # & ranked findings so repair prompts stay focused and under API token limits.
                 if condition.use_structured_report:
@@ -698,8 +723,23 @@ class LoopController:
                     feedback, encoding="utf-8"
                 )
                 record.feedback_path = str(fb_file)
+                _emit(
+                    "feedback_ready",
+                    iteration=iteration,
+                    feedback_text=feedback,
+                    feedback_mode=(
+                        "refinement_agent"
+                        if condition.use_refinement_agent
+                        else "raw_test_output"
+                    ),
+                    token_warnings=refinement_warnings,
+                )
             except RunCancelledError:
                 stop_reason = "stopped_by_user"
+                break
+            except TokenLimitError as exc:
+                stop_reason = exc.kind
+                fatal_token_error = exc
                 break
 
         finished_at = datetime.now(timezone.utc)
@@ -718,6 +758,9 @@ class LoopController:
             if last_report
             else 0
         )
+        token_limit_failures_n = sum(1 for r in iteration_records if r.token_limit_hit) + (
+            1 if fatal_token_error is not None else 0
+        )
 
         summary = RunSummary(
             run_id=effective_run_id,
@@ -730,7 +773,7 @@ class LoopController:
             duration_sec=round(time.monotonic() - t_start, 3),
             stop_reason=stop_reason,
             functional_succeeded=last_functional_ok,
-            succeeded=bool(last_report and last_report.overall_passed),
+            succeeded=bool(last_report and last_report.overall_passed and fatal_token_error is None),
             iterations_completed=len(iteration_records),
             final_tests_passed=last_report.tests_passed if last_report else 0,
             final_tests_total=last_report.tests_total if last_report else 0,
@@ -740,6 +783,11 @@ class LoopController:
             final_static_findings_count=final_static_n,
             final_security_findings_count=final_security_n,
             total_regressions=total_regressions,
+            token_limit_failures=token_limit_failures_n,
+            error_kind=fatal_token_error.kind if fatal_token_error else "",
+            error_title=fatal_token_error.user_title if fatal_token_error else "",
+            error_advice=fatal_token_error.user_advice if fatal_token_error else "",
+            error_message=fatal_token_error.raw_error if fatal_token_error else "",
             git_branch=branch_name,
             git_remote_url=self.config.git.remote_url,
             workspace_dir=str(workspace.repo_dir),
@@ -751,6 +799,8 @@ class LoopController:
         (results_dir / "summary.json").write_text(
             summary.model_dump_json(indent=2), encoding="utf-8"
         )
+        if fatal_token_error is not None:
+            raise fatal_token_error
         _emit(
             "run_completed",
             run_id=effective_run_id,

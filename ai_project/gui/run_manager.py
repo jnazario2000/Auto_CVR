@@ -13,9 +13,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from experiments.metrics import discover_run_dirs
+from experiments.conditions import CONDITIONS
+from experiments.metrics import compute_run_metrics, discover_run_dirs
 from harness.config import HarnessConfig
-from harness.llm_client import LLMMessage
+from harness.llm_client import LLMMessage, TokenLimitError, classify_token_error
 from harness.loop_controller import (
     IterationControl,
     LoopController,
@@ -52,6 +53,9 @@ class ActiveRun:
     events: list[dict[str, Any]] = field(default_factory=list)
     summary: dict[str, Any] | None = None
     error: str | None = None
+    error_kind: str = ""
+    error_title: str = ""
+    error_advice: str = ""
     _event_cv: threading.Condition = field(default_factory=threading.Condition, repr=False)
 
     def to_dict(self, *, include_events: bool = False) -> dict[str, Any]:
@@ -80,6 +84,9 @@ class ActiveRun:
             "iterations": self.iterations,
             "summary": self.summary,
             "error": self.error,
+            "error_kind": self.error_kind,
+            "error_title": self.error_title,
+            "error_advice": self.error_advice,
         }
         if include_events:
             payload["events"] = self.events[-100:]
@@ -197,12 +204,39 @@ class RunManager:
                     rec["github_links"] = evt.get("github_links") or {}
                     rec["report_markdown"] = evt.get("report_markdown") or ""
                     rec["suspect_regions"] = evt.get("suspect_regions") or []
+                    rec["feedback_sent"] = ""
+                    rec["feedback_mode"] = (
+                        "raw_test_output"
+                        if active.condition == "baseline_raw"
+                        else "refinement_agent"
+                    )
                     active.iterations.append(rec)
                     active.current_phase = "iteration_done"
+                    tok_note = (
+                        " — TOKEN LIMIT HIT (model output was truncated)"
+                        if rec.get("token_limit_hit")
+                        else ""
+                    )
                     active.phase_message = (
                         f"Iteration {rec.get('iteration')} complete "
-                        f"({rec.get('tests_passed', 0)}/{rec.get('tests_total', 0)} tests passed)."
+                        f"({rec.get('tests_passed', 0)}/{rec.get('tests_total', 0)} tests passed){tok_note}."
                     )
+                elif etype == "feedback_ready":
+                    fb_iter = int(evt.get("iteration", 0))
+                    fb_text = str(evt.get("feedback_text") or "")
+                    fb_mode = str(evt.get("feedback_mode") or "")
+                    fb_warns = list(evt.get("token_warnings") or [])
+                    for it_rec in reversed(active.iterations):
+                        if int(it_rec.get("iteration", 0)) == fb_iter:
+                            it_rec["feedback_sent"] = fb_text
+                            if fb_mode:
+                                it_rec["feedback_mode"] = fb_mode
+                            if fb_warns:
+                                it_rec["token_limit_hit"] = True
+                                existing = list(it_rec.get("token_limit_warnings") or [])
+                                existing.extend(fb_warns)
+                                it_rec["token_limit_warnings"] = existing
+                            break
                 elif etype == "waiting_for_user":
                     active.status = "waiting_for_user"
                     active.pause_reason = str(evt.get("pause_reason") or "review")
@@ -256,19 +290,58 @@ class RunManager:
                 on_event=_on_event,
                 iteration_control=active.control,
             )
-        except Exception as exc:  # noqa: BLE001
-            err_msg = f"{type(exc).__name__}: {exc}"
-            tb = traceback.format_exc()
+        except TokenLimitError as exc:
             with active._event_cv:
                 active.status = "failed"
-                active.error = f"{err_msg}\n{tb[-1500:]}"
+                active.error_kind = exc.kind
+                active.error_title = exc.user_title
+                active.error_advice = exc.user_advice
+                active.error = (
+                    f"{exc.user_title} (Iteration {exc.iteration}, {exc.agent_role} / "
+                    f"{exc.provider}:{exc.model})\n\n{exc.user_advice}\n\n"
+                    f"Provider error: {exc.raw_error}"
+                )
                 active.current_phase = "error"
-                active.phase_message = err_msg
+                active.phase_message = (
+                    f"{exc.user_title} on Iteration {exc.iteration} ({exc.model})."
+                )
                 active.finished_at = datetime.now(timezone.utc).isoformat()
                 active.events.append(
                     {
                         "type": "run_failed",
                         "timestamp": active.finished_at,
+                        "error_kind": exc.kind,
+                        "error_title": exc.user_title,
+                        "error_advice": exc.user_advice,
+                        "error": active.error,
+                    }
+                )
+                active._event_cv.notify_all()
+        except Exception as exc:  # noqa: BLE001
+            err_msg = f"{type(exc).__name__}: {exc}"
+            tb = traceback.format_exc()
+            classified = classify_token_error(exc, err_msg)
+            with active._event_cv:
+                active.status = "failed"
+                if classified is not None:
+                    kind, title, advice = classified
+                    active.error_kind = kind
+                    active.error_title = title
+                    active.error_advice = advice
+                    active.phase_message = f"{title} — {err_msg}"
+                else:
+                    active.error_kind = "error"
+                    active.phase_message = err_msg
+                active.error = f"{err_msg}\n{tb[-1500:]}"
+                active.current_phase = "error"
+                active.finished_at = datetime.now(timezone.utc).isoformat()
+                active.events.append(
+                    {
+                        "type": "run_failed",
+                        "timestamp": active.finished_at,
+                        "error_kind": active.error_kind,
+                        "error_title": active.error_title,
+                        "error_advice": active.error_advice,
                         "error": err_msg,
                     }
                 )
@@ -293,16 +366,45 @@ class RunManager:
 
         for a in sorted(active_list, key=lambda x: x.started_at, reverse=True):
             seen.add(a.run_id)
+            last_iter = a.iterations[-1] if a.iterations else {}
+            s_obj = a.summary or {}
             items.append(
                 {
                     "run_id": a.run_id,
+                    "folder_name": Path(a.results_dir).name if a.results_dir else a.run_id,
                     "task_id": a.task_id,
                     "condition": a.condition,
+                    "condition_display": (
+                        CONDITIONS[a.condition].display_name
+                        if a.condition in CONDITIONS
+                        else a.condition
+                    ),
                     "seed": a.seed,
                     "status": a.status,
                     "started_at": a.started_at,
                     "iterations_completed": len(a.iterations),
                     "budget": a.budget,
+                    "succeeded": bool(s_obj.get("succeeded", last_iter.get("overall_passed", False))),
+                    "functional_succeeded": bool(
+                        s_obj.get("functional_succeeded", last_iter.get("functional_passed", False))
+                    ),
+                    "tests_passed": int(
+                        s_obj.get("final_tests_passed", last_iter.get("tests_passed", 0))
+                    ),
+                    "tests_total": int(
+                        s_obj.get("final_tests_total", last_iter.get("tests_total", 0))
+                    ),
+                    "final_findings_count": int(
+                        s_obj.get("final_findings_count", last_iter.get("findings_count", 0))
+                    ),
+                    "token_limit_failures": int(
+                        s_obj.get(
+                            "token_limit_failures",
+                            sum(1 for it in a.iterations if it.get("token_limit_hit"))
+                            + (1 if a.error_kind in ("quota_exhausted", "context_length_exceeded") else 0),
+                        )
+                    ),
+                    "error_kind": a.error_kind or str(s_obj.get("error_kind", "")),
                     "git_branch": a.git_branch,
                     "live": True,
                 }
@@ -319,22 +421,36 @@ class RunManager:
             if rid in seen:
                 continue
             seen.add(rid)
+            cond_name = str(summary.get("condition", ""))
+            stop_reason = str(summary.get("stop_reason", ""))
+            err_kind = str(summary.get("error_kind", ""))
+            hist_status = (
+                "failed"
+                if err_kind or stop_reason in ("quota_exhausted", "context_length_exceeded")
+                else ("stopped" if stop_reason == "stopped_by_user" else "completed")
+            )
             historical.append(
                 {
                     "run_id": rid,
+                    "folder_name": run_dir.name,
                     "task_id": str(summary.get("task_id", "")),
-                    "condition": str(summary.get("condition", "")),
-                    "seed": int(summary.get("seed", 0)),
-                    "status": (
-                        "stopped"
-                        if summary.get("stop_reason") == "stopped_by_user"
-                        else "completed"
+                    "condition": cond_name,
+                    "condition_display": (
+                        CONDITIONS[cond_name].display_name
+                        if cond_name in CONDITIONS
+                        else cond_name
                     ),
+                    "seed": int(summary.get("seed", 0)),
+                    "status": hist_status,
                     "started_at": str(summary.get("started_at", "")),
                     "iterations_completed": int(summary.get("iterations_completed", 0)),
                     "succeeded": bool(summary.get("succeeded", False)),
+                    "functional_succeeded": bool(summary.get("functional_succeeded", False)),
                     "tests_passed": int(summary.get("final_tests_passed", 0)),
                     "tests_total": int(summary.get("final_tests_total", 0)),
+                    "final_findings_count": int(summary.get("final_findings_count", 0)),
+                    "token_limit_failures": int(summary.get("token_limit_failures", 0)),
+                    "error_kind": err_kind,
                     "git_branch": str(summary.get("git_branch", "")),
                     "live": False,
                 }
@@ -476,12 +592,35 @@ class RunManager:
                     if candidate.exists():
                         md = candidate.read_text(encoding="utf-8", errors="replace")
                         break
+                fb_text = ""
+                for fb_candidate in (
+                    run_dir / "iterations" / f"iter_{it_num:02d}" / "feedback_sent_to_code_agent.txt",
+                    run_dir / f"iteration_{it_num:02d}_feedback.txt",
+                ):
+                    if fb_candidate.exists():
+                        fb_text = fb_candidate.read_text(encoding="utf-8", errors="replace")
+                        break
+                cond_str = str(summary.get("condition", ""))
                 enriched = dict(rec)
                 enriched["github_links"] = links
                 enriched["report_markdown"] = md
+                enriched["feedback_sent"] = fb_text
+                enriched["feedback_mode"] = (
+                    "raw_test_output" if cond_str == "baseline_raw" else "refinement_agent"
+                )
                 iters_enriched.append(enriched)
 
             base_links = build_github_links(remote, branch, "", 0, pushed=False)
+            stop_reason = str(summary.get("stop_reason", "completed"))
+            err_kind = str(summary.get("error_kind", ""))
+            err_title = str(summary.get("error_title", ""))
+            err_advice = str(summary.get("error_advice", ""))
+            err_msg = str(summary.get("error_message", "")) or None
+            hist_status = (
+                "failed"
+                if err_kind or stop_reason in ("quota_exhausted", "context_length_exceeded")
+                else ("stopped" if stop_reason == "stopped_by_user" else "completed")
+            )
             return {
                 "run_id": run_id,
                 "task_id": str(summary.get("task_id", "")),
@@ -492,23 +631,120 @@ class RunManager:
                 "push_to_github": True,
                 "pause_between_iterations": False,
                 "waiting_for_user": False,
-                "status": (
-                    "stopped"
-                    if summary.get("stop_reason") == "stopped_by_user"
-                    else "completed"
-                ),
+                "status": hist_status,
                 "started_at": summary.get("started_at"),
                 "finished_at": summary.get("finished_at"),
                 "current_iteration": len(iters_enriched),
-                "current_phase": "finished",
-                "phase_message": f"Loaded historical run ({summary.get('stop_reason', 'completed')}).",
+                "current_phase": "error" if hist_status == "failed" else "finished",
+                "phase_message": (
+                    f"{err_title} ({stop_reason})"
+                    if err_title
+                    else f"Loaded historical run ({stop_reason})."
+                ),
                 "git_branch": branch,
                 "github_repo_url": base_links.get("repo_url", ""),
                 "workspace_dir": str(summary.get("workspace_dir", "")),
                 "results_dir": str(run_dir),
+                "folder_name": run_dir.name,
                 "iterations": iters_enriched,
                 "summary": summary,
-                "error": None,
+                "error": err_msg,
+                "error_kind": err_kind,
+                "error_title": err_title,
+                "error_advice": err_advice,
                 "events": [],
             }
         return None
+
+    def _find_completed_run_dir(self, run_id: str) -> Path | None:
+        active = self.get_active(run_id)
+        if active is not None and active.results_dir:
+            p = Path(active.results_dir)
+            if (p / "summary.json").exists():
+                return p
+        results_dir = self.base_config.resolve_path(self.base_config.paths.results_dir)
+        for run_dir in discover_run_dirs(results_dir):
+            if run_dir.name == run_id:
+                return run_dir
+            try:
+                summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                continue
+            if str(summary.get("run_id", run_dir.name)) == run_id:
+                return run_dir
+        return None
+
+    def compare_runs(self, run_a_id: str, run_b_id: str) -> dict[str, Any]:
+        """Compute standardized side-by-side metrics and deltas for any two completed runs."""
+        dir_a = self._find_completed_run_dir(run_a_id)
+        if dir_a is None:
+            raise KeyError(
+                f"Completed run '{run_a_id}' not found (wait for the run to finish before comparing)."
+            )
+        dir_b = self._find_completed_run_dir(run_b_id)
+        if dir_b is None:
+            raise KeyError(
+                f"Completed run '{run_b_id}' not found (wait for the run to finish before comparing)."
+            )
+
+        def _pack(rdir: Path) -> dict[str, Any]:
+            m = compute_run_metrics(rdir)
+            summary = json.loads((rdir / "summary.json").read_text(encoding="utf-8"))
+            links = build_github_links(
+                str(summary.get("git_remote_url", "")),
+                str(summary.get("git_branch", "")),
+                "",
+                0,
+                pushed=any(bool(it.get("pushed_to_github")) for it in (summary.get("iterations") or [])),
+            )
+            cond_meta = CONDITIONS.get(m.condition)
+            return {
+                **m.to_dict(),
+                "folder_name": rdir.name,
+                "condition_display": cond_meta.display_name if cond_meta else m.condition,
+                "github_branch_url": links.get("branch_url", ""),
+                "github_repo_url": links.get("repo_url", ""),
+                "trajectory": [
+                    {
+                        "iteration": int(it.get("iteration", 0)),
+                        "tests_passed": int(it.get("tests_passed", 0)),
+                        "tests_total": int(it.get("tests_total", 0)),
+                        "findings_count": int(it.get("findings_count", 0)),
+                        "static_findings_count": int(it.get("static_findings_count", 0)),
+                        "security_findings_count": int(it.get("security_findings_count", 0)),
+                        "coverage_percent": it.get("coverage_percent"),
+                        "progress_score": float(it.get("progress_score", 0.0)),
+                        "functional_passed": bool(it.get("functional_passed", False)),
+                        "overall_passed": bool(it.get("overall_passed", False)),
+                    }
+                    for it in (summary.get("iterations") or [])
+                ],
+            }
+
+        a = _pack(dir_a)
+        b = _pack(dir_b)
+        cov_delta = (
+            round(float(a["final_coverage_percent"]) - float(b["final_coverage_percent"]), 2)
+            if a["final_coverage_percent"] is not None and b["final_coverage_percent"] is not None
+            else None
+        )
+        deltas = {
+            "test_pass_rate": round(float(a["test_pass_rate"]) - float(b["test_pass_rate"]), 4),
+            "tests_passed": int(a["tests_passed"]) - int(b["tests_passed"]),
+            "functional_succeeded": int(bool(a["functional_succeeded"])) - int(bool(b["functional_succeeded"])),
+            "succeeded": int(bool(a["succeeded"])) - int(bool(b["succeeded"])),
+            "final_coverage_percent": cov_delta,
+            "final_progress_score": round(
+                float(a["final_progress_score"]) - float(b["final_progress_score"]), 4
+            ),
+            "remaining_findings": int(a["remaining_findings"]) - int(b["remaining_findings"]),
+            "remaining_syntax_findings": int(a["remaining_syntax_findings"]) - int(b["remaining_syntax_findings"]),
+            "remaining_static_findings": int(a["remaining_static_findings"]) - int(b["remaining_static_findings"]),
+            "remaining_security_findings": int(a["remaining_security_findings"]) - int(b["remaining_security_findings"]),
+            "regression_count": int(a["regression_count"]) - int(b["regression_count"]),
+            "regression_rate": round(float(a["regression_rate"]) - float(b["regression_rate"]), 4),
+            "iterations_completed": int(a["iterations_completed"]) - int(b["iterations_completed"]),
+            "total_tokens": int(a["total_tokens"]) - int(b["total_tokens"]),
+            "run_duration_sec": round(float(a["run_duration_sec"]) - float(b["run_duration_sec"]), 2),
+        }
+        return {"run_a": a, "run_b": b, "deltas": deltas}

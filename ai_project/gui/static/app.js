@@ -4,6 +4,7 @@ const state = {
   templates: [],
   selectedTemplateId: "web_app_flask",
   tasks: [],
+  runs: [],
   tests: {},          // { "tests/test_app.py": "..." }
   activeTestPath: "",
   pendingProposal: null,
@@ -12,6 +13,33 @@ const state = {
   eventSource: null,
   health: null,
 };
+
+const CONDITION_HELP = {
+  structured_report: {
+    cls: "",
+    html:
+      "<strong>Full Verification Pipeline:</strong> Runs syntax, Ruff/mypy, pytest+coverage, and Bandit + builds the AST/coverage Knowledge Graph + sends a structured report to the <strong>Refinement Agent</strong>. Stops when all 4 stages pass.",
+  },
+  baseline_raw: {
+    cls: "baseline-mode",
+    html:
+      "<strong>Without Verification Pipeline (Raw Baseline):</strong> The coding agent sees <strong>ONLY raw syntax/pytest pass/fail output</strong> (no verification report, no knowledge graph, no Ruff/mypy/Bandit feedback, no Refinement Agent). Stops as soon as functional tests pass; post-hoc static/security checks still run silently for apples-to-apples quality comparison.",
+  },
+  structured_no_graph: {
+    cls: "",
+    html:
+      "<strong>No-Graph Ablation:</strong> Runs the 4-stage verification pipeline and Refinement Agent, with Knowledge Graph fault localization disabled.",
+  },
+};
+
+function updateConditionInfo() {
+  const sel = $("runConditionSelect");
+  const box = $("conditionInfoBox");
+  if (!sel || !box) return;
+  const info = CONDITION_HELP[sel.value] || CONDITION_HELP.structured_report;
+  box.className = `condition-info ${info.cls}`.trim();
+  box.innerHTML = info.html;
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -429,11 +457,216 @@ function acceptEnhancerProposal() {
 /* --------------------------------------------------------------------------
  * Step 3: Live Runs, Pause/Continue/Auto-Continue, & GitHub Links
  * -------------------------------------------------------------------------- */
+function formatRunOptionLabel(r) {
+  const shortCond =
+    r.condition === "baseline_raw"
+      ? "Without Pipeline"
+      : r.condition === "structured_no_graph"
+      ? "No Graph"
+      : "With Pipeline";
+  const folderTag = r.folder_name && r.folder_name !== r.run_id ? `[${r.folder_name}] ` : "";
+  const testsStr = r.tests_total ? `${r.tests_passed}/${r.tests_total} tests` : `${r.iterations_completed} iters`;
+  const findingsStr = r.final_findings_count != null ? `, ${r.final_findings_count} findings` : "";
+  return `${folderTag}${r.task_id} • ${shortCond} • ${testsStr}${findingsStr} (s${r.seed})`;
+}
+
+function populateCompareSelectors(runs) {
+  const selA = $("compareRunA");
+  const selB = $("compareRunB");
+  if (!selA || !selB) return;
+  const completed = (runs || []).filter(
+    (r) => !r.live || r.status === "completed" || r.status === "stopped"
+  );
+  const prevA = selA.value;
+  const prevB = selB.value;
+
+  const optsHtml = completed.length
+    ? completed
+        .map(
+          (r) =>
+            `<option value="${escapeHtml(r.run_id)}">${escapeHtml(formatRunOptionLabel(r))}</option>`
+        )
+        .join("")
+    : `<option value="">-- No completed runs yet --</option>`;
+  selA.innerHTML = optsHtml;
+  selB.innerHTML = optsHtml;
+
+  if (prevA && completed.some((r) => r.run_id === prevA)) {
+    selA.value = prevA;
+  } else {
+    const firstWith = completed.find((r) => r.condition === "structured_report");
+    if (firstWith) selA.value = firstWith.run_id;
+  }
+
+  if (prevB && completed.some((r) => r.run_id === prevB)) {
+    selB.value = prevB;
+  } else {
+    const firstWithout = completed.find((r) => r.condition === "baseline_raw");
+    if (firstWithout) {
+      selB.value = firstWithout.run_id;
+    } else if (completed.length > 1) {
+      selB.value = completed[1].run_id;
+    }
+  }
+}
+
+async function compareSelectedRuns() {
+  const runA = $("compareRunA")?.value;
+  const runB = $("compareRunB")?.value;
+  const out = $("compareResult");
+  if (!out) return;
+  if (!runA || !runB) {
+    out.innerHTML = `<div class="empty-state">Complete at least two runs to compare them side by side.</div>`;
+    return;
+  }
+  out.innerHTML = `<div class="status-inline">Computing standardized comparison metrics...</div>`;
+  try {
+    const resp = await fetch(
+      `/api/runs/compare?run_a=${encodeURIComponent(runA)}&run_b=${encodeURIComponent(runB)}`
+    );
+    const data = await resp.json();
+    if (!resp.ok) {
+      out.innerHTML = `<div class="error-box">${escapeHtml(data.error || "Comparison failed")}</div>`;
+      return;
+    }
+    renderComparisonResult(data);
+  } catch (err) {
+    out.innerHTML = `<div class="error-box">Comparison failed: ${escapeHtml(String(err))}</div>`;
+  }
+}
+
+function renderComparisonResult(data) {
+  const out = $("compareResult");
+  const a = data.run_a;
+  const b = data.run_b;
+  const d = data.deltas;
+
+  const fmtDelta = (val, { higherBetter = true, suffix = "", pct = false, decimals = 0 } = {}) => {
+    if (val === null || val === undefined || Number.isNaN(val)) {
+      return `<span class="delta-neutral">N/A</span>`;
+    }
+    const scaled = pct ? val * 100 : val;
+    const rounded = Number(scaled.toFixed(decimals));
+    const sign = rounded > 0 ? "+" : "";
+    const txt = `${sign}${rounded.toFixed(decimals)}${pct ? "%" : suffix}`;
+    if (rounded === 0) return `<span class="delta-neutral">${txt}</span>`;
+    const isGood = higherBetter ? rounded > 0 : rounded < 0;
+    return `<span class="${isGood ? "delta-good" : "delta-bad"}">${txt}</span>`;
+  };
+
+  const passBadge = (ok) =>
+    `<span class="pill ${ok ? "pill-ok" : "pill-fail"}">${ok ? "PASS" : "FAIL"}</span>`;
+
+  const fmtTraj = (traj) =>
+    (traj || [])
+      .map(
+        (t) =>
+          `Iter ${t.iteration}: ${t.tests_passed}/${t.tests_total} tests, ${t.findings_count} findings`
+      )
+      .join(" &rarr; ");
+
+  const labelA = a.folder_name && a.folder_name !== a.run_id ? `${a.folder_name}` : a.run_id;
+  const labelB = b.folder_name && b.folder_name !== b.run_id ? `${b.folder_name}` : b.run_id;
+
+  const ghLink = (r) =>
+    r.github_branch_url
+      ? `<a href="${escapeHtml(r.github_branch_url)}" target="_blank" rel="noopener" style="color:#93c5fd">Open GitHub Branch &#8599;</a>`
+      : `<span class="delta-neutral">Local only</span>`;
+
+  out.innerHTML = `
+    <div class="compare-summary-banner">
+      Comparing <strong>Run A</strong> (<code>${escapeHtml(labelA)}</code> — ${escapeHtml(a.condition_display)})
+      vs. <strong>Run B</strong> (<code>${escapeHtml(labelB)}</code> — ${escapeHtml(b.condition_display)}).
+      Delta column shows <strong>Run A &minus; Run B</strong> (green = Run A better).
+    </div>
+    <table class="compare-table">
+      <thead>
+        <tr>
+          <th>Metric</th>
+          <th>Run A: ${escapeHtml(a.condition_display)}</th>
+          <th>Run B: ${escapeHtml(b.condition_display)}</th>
+          <th>Delta (A &minus; B)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Functional Tests Passed</strong></td>
+          <td><strong>${a.tests_passed}/${a.tests_total}</strong> (${(a.test_pass_rate * 100).toFixed(1)}%) ${passBadge(a.functional_succeeded)}</td>
+          <td><strong>${b.tests_passed}/${b.tests_total}</strong> (${(b.test_pass_rate * 100).toFixed(1)}%) ${passBadge(b.functional_succeeded)}</td>
+          <td>${fmtDelta(d.test_pass_rate, { higherBetter: true, pct: true, decimals: 1 })} (${fmtDelta(d.tests_passed, { higherBetter: true })} tests)</td>
+        </tr>
+        <tr>
+          <td><strong>Full 4-Stage Verification</strong><br><small style="color:var(--muted)">Syntax + Ruff/mypy + Tests + Bandit</small></td>
+          <td>${passBadge(a.succeeded)}</td>
+          <td>${passBadge(b.succeeded)}</td>
+          <td>${fmtDelta(d.succeeded, { higherBetter: true })}</td>
+        </tr>
+        <tr>
+          <td><strong>Remaining Findings (Post-Hoc)</strong></td>
+          <td><strong>${a.remaining_findings}</strong> total (syntax: ${a.remaining_syntax_findings}, static: ${a.remaining_static_findings}, security: ${a.remaining_security_findings})</td>
+          <td><strong>${b.remaining_findings}</strong> total (syntax: ${b.remaining_syntax_findings}, static: ${b.remaining_static_findings}, security: ${b.remaining_security_findings})</td>
+          <td>${fmtDelta(d.remaining_findings, { higherBetter: false })} total<br><small>static ${fmtDelta(d.remaining_static_findings, { higherBetter: false })}, sec ${fmtDelta(d.remaining_security_findings, { higherBetter: false })}</small></td>
+        </tr>
+        <tr>
+          <td><strong>Line Coverage</strong></td>
+          <td>${a.final_coverage_percent != null ? a.final_coverage_percent.toFixed(2) + "%" : "N/A"}</td>
+          <td>${b.final_coverage_percent != null ? b.final_coverage_percent.toFixed(2) + "%" : "N/A"}</td>
+          <td>${fmtDelta(d.final_coverage_percent, { higherBetter: true, suffix: "%", decimals: 2 })}</td>
+        </tr>
+        <tr>
+          <td><strong>Final Progress Score</strong></td>
+          <td>${Number(a.final_progress_score).toFixed(3)}</td>
+          <td>${Number(b.final_progress_score).toFixed(3)}</td>
+          <td>${fmtDelta(d.final_progress_score, { higherBetter: true, decimals: 3 })}</td>
+        </tr>
+        <tr>
+          <td><strong>Iterations &amp; Convergence</strong></td>
+          <td>${a.iterations_completed} total (func: ${a.iterations_to_functional_convergence ?? "—"}, full: ${a.iterations_to_convergence ?? "—"})</td>
+          <td>${b.iterations_completed} total (func: ${b.iterations_to_functional_convergence ?? "—"}, full: ${b.iterations_to_convergence ?? "—"})</td>
+          <td>${fmtDelta(d.iterations_completed, { higherBetter: false })} iters</td>
+        </tr>
+        <tr>
+          <td><strong>Regressions</strong></td>
+          <td>${a.regression_count} (${(a.regression_rate * 100).toFixed(1)}% of transitions)</td>
+          <td>${b.regression_count} (${(b.regression_rate * 100).toFixed(1)}% of transitions)</td>
+          <td>${fmtDelta(d.regression_count, { higherBetter: false })}</td>
+        </tr>
+        <tr>
+          <td><strong>Stop Reason</strong></td>
+          <td><code>${escapeHtml(a.stop_reason)}</code></td>
+          <td><code>${escapeHtml(b.stop_reason)}</code></td>
+          <td><span class="delta-neutral">—</span></td>
+        </tr>
+        <tr>
+          <td><strong>LLM Tokens &amp; Duration</strong></td>
+          <td>${Number(a.total_tokens).toLocaleString()} tok (code: ${Number(a.code_agent_tokens).toLocaleString()}, refine: ${Number(a.refinement_agent_tokens).toLocaleString()}) • ${Number(a.run_duration_sec).toFixed(1)}s</td>
+          <td>${Number(b.total_tokens).toLocaleString()} tok (code: ${Number(b.code_agent_tokens).toLocaleString()}, refine: ${Number(b.refinement_agent_tokens).toLocaleString()}) • ${Number(b.run_duration_sec).toFixed(1)}s</td>
+          <td>${fmtDelta(d.total_tokens, { higherBetter: false })} tok<br><small>${fmtDelta(d.run_duration_sec, { higherBetter: false, suffix: "s", decimals: 1 })}</small></td>
+        </tr>
+        <tr>
+          <td><strong>Iteration Trajectory</strong></td>
+          <td><small>${fmtTraj(a.trajectory)}</small></td>
+          <td><small>${fmtTraj(b.trajectory)}</small></td>
+          <td><span class="delta-neutral">—</span></td>
+        </tr>
+        <tr>
+          <td><strong>GitHub Snapshot</strong></td>
+          <td>${ghLink(a)}</td>
+          <td>${ghLink(b)}</td>
+          <td><span class="delta-neutral">—</span></td>
+        </tr>
+      </tbody>
+    </table>
+  `;
+}
+
 async function refreshRunsList() {
   const resp = await fetch("/api/runs");
   const data = await resp.json();
   const listEl = $("recentRunsList");
   const runs = data.runs || [];
+  state.runs = runs;
+  populateCompareSelectors(runs);
   if (!runs.length) {
     listEl.innerHTML = `<div class="empty-state">No runs yet.</div>`;
     return;
@@ -450,13 +683,33 @@ async function refreshRunsList() {
         : r.status === "failed"
         ? "pill-fail"
         : "pill-ok";
+    const condBadge =
+      r.condition === "baseline_raw"
+        ? `<span class="pill pill-warn" style="font-size:0.7rem;padding:2px 7px">NO PIPELINE</span>`
+        : `<span class="pill pill-info" style="font-size:0.7rem;padding:2px 7px">WITH PIPELINE</span>`;
+    const tokenBadge =
+      r.token_limit_failures > 0 ||
+      r.error_kind === "quota_exhausted" ||
+      r.error_kind === "context_length_exceeded"
+        ? `<span class="pill pill-fail" style="font-size:0.7rem;padding:2px 7px">TOKEN LIMIT</span>`
+        : "";
+    const folderLine =
+      r.folder_name && r.folder_name !== r.run_id
+        ? `<div style="color:#93c5fd;font-size:0.75rem">📁 ${escapeHtml(r.folder_name)}</div>`
+        : "";
+    const scoreStr = r.tests_total ? ` • ${r.tests_passed}/${r.tests_total} tests` : "";
     div.innerHTML = `
       <div class="row-top">
         <strong>${escapeHtml(r.task_id)}</strong>
         <span class="pill ${pillClass}">${escapeHtml(r.status)}</span>
       </div>
-      <div>${escapeHtml(r.condition)} • iters=${r.iterations_completed} • seed=${r.seed}</div>
-      <div style="color:var(--muted);font-size:0.74rem">${escapeHtml(r.run_id)}</div>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:2px 0">
+        ${condBadge}
+        ${tokenBadge}
+        <span>iters=${r.iterations_completed}${scoreStr} • seed=${r.seed}</span>
+      </div>
+      ${folderLine}
+      <div style="color:var(--muted);font-size:0.73rem">${escapeHtml(r.run_id)}</div>
     `;
     div.addEventListener("click", () => attachToRun(r.run_id));
     listEl.appendChild(div);
@@ -575,6 +828,21 @@ function renderActiveRun(run) {
   pill.textContent = label;
   pill.className = `pill ${cls}`;
 
+  const isBaseline = run.condition === "baseline_raw";
+  const modePill = $("runModePill");
+  if (modePill) {
+    if (isBaseline) {
+      modePill.textContent = "WITHOUT PIPELINE (RAW TESTS ONLY)";
+      modePill.className = "pill pill-warn";
+    } else if (run.condition === "structured_no_graph") {
+      modePill.textContent = "WITH PIPELINE (NO GRAPH)";
+      modePill.className = "pill pill-info";
+    } else {
+      modePill.textContent = "WITH VERIFICATION PIPELINE";
+      modePill.className = "pill pill-info";
+    }
+  }
+
   $("runHeaderTitle").textContent = `${run.task_id} — ${run.condition} (Iteration ${run.current_iteration}/${run.budget})`;
   $("runMetaLine").innerHTML =
     `Run ID: <code>${escapeHtml(run.run_id)}</code>` +
@@ -595,17 +863,76 @@ function renderActiveRun(run) {
   $("btnStopRun").disabled = isStopping;
   $("btnStopRun").textContent = isStopping ? "Stopping..." : "Stop Run";
 
-  // Highlight current phase pill
+  // Highlight current phase pill & adapt step labels for baseline_raw
+  const phaseLabels = isBaseline
+    ? {
+        generating_code: "1. Code Agent",
+        verifying: "2. Pytest (+Post-Hoc Eval)",
+        building_graph: "3. Knowledge Graph (Off)",
+        committing_git: "4. GitHub Push",
+        refining_prompt: "5. Raw Test Feedback",
+      }
+    : {
+        generating_code: "1. Code Agent",
+        verifying: "2. Docker Verifier",
+        building_graph:
+          run.condition === "structured_no_graph"
+            ? "3. Knowledge Graph (Off)"
+            : "3. Knowledge Graph",
+        committing_git: "4. GitHub Push",
+        refining_prompt: "5. Refine / Review",
+      };
   document.querySelectorAll("#phaseTrack .phase-step").forEach((el) => {
     const p = el.dataset.phase;
+    if (phaseLabels[p]) el.textContent = phaseLabels[p];
+    const skipped =
+      p === "building_graph" && (isBaseline || run.condition === "structured_no_graph");
+    el.classList.toggle("skipped", skipped);
     const active =
-      p === run.current_phase ||
-      (p === "generating_code" && run.current_phase === "writing_files") ||
-      (p === "committing_git" && run.current_phase === "generating_report") ||
-      (p === "refining_prompt" && run.current_phase === "paused_for_review");
+      !skipped &&
+      (p === run.current_phase ||
+        (p === "generating_code" && run.current_phase === "writing_files") ||
+        (p === "committing_git" && run.current_phase === "generating_report") ||
+        (p === "refining_prompt" && run.current_phase === "paused_for_review"));
     el.classList.toggle("active", active);
   });
   $("phaseMessage").textContent = run.phase_message || "";
+
+  // Dedicated Token Limit / Quota Exhausted Alert Banner
+  const tokenAlertBox = $("tokenAlertBox");
+  if (tokenAlertBox) {
+    const isFatalToken =
+      run.error_kind === "quota_exhausted" || run.error_kind === "context_length_exceeded";
+    const truncatedIters = (run.iterations || []).filter((it) => it.token_limit_hit);
+    if (isFatalToken) {
+      const title = run.error_title || "Model Ran Out of Tokens";
+      const advice =
+        run.error_advice ||
+        "Check your API quota/rate limit in .env or switch models / adjust max_tokens in config.yaml.";
+      tokenAlertBox.className = "token-alert fatal";
+      tokenAlertBox.innerHTML = `
+        <h4>&#9888; ${escapeHtml(title)}</h4>
+        <p>${escapeHtml(advice)}</p>
+      `;
+    } else if (truncatedIters.length > 0) {
+      const itemsHtml = truncatedIters
+        .flatMap((it) =>
+          (it.token_limit_warnings && it.token_limit_warnings.length
+            ? it.token_limit_warnings
+            : [`Iteration ${it.iteration} hit the model's output token limit and was truncated.`]
+          ).map((w) => `<li><strong>Iteration ${it.iteration}:</strong> ${escapeHtml(w)}</li>`)
+        )
+        .join("");
+      tokenAlertBox.className = "token-alert";
+      tokenAlertBox.innerHTML = `
+        <h4>&#9888; Token Limit Warning (${truncatedIters.length} iteration${truncatedIters.length === 1 ? "" : "s"} truncated)</h4>
+        <ul>${itemsHtml}</ul>
+      `;
+    } else {
+      tokenAlertBox.className = "token-alert hidden";
+      tokenAlertBox.innerHTML = "";
+    }
+  }
 
   if (run.error) {
     $("runErrorBox").textContent = run.error;
@@ -654,6 +981,33 @@ function renderActiveRun(run) {
       ? `<span class="pill pill-fail">REGRESSION DETECTED</span>`
       : "";
 
+    const tokenLimitBadge = iter.token_limit_hit
+      ? `<span class="pill pill-warn">TOKEN LIMIT HIT</span>`
+      : "";
+
+    const tokenWarnList = iter.token_limit_warnings || [];
+    const tokenWarningHtml =
+      iter.token_limit_hit || tokenWarnList.length
+        ? `<div class="iter-token-warning">
+            <strong>&#9888; Model ran out of output tokens on this iteration</strong>
+            <ul>${(tokenWarnList.length
+              ? tokenWarnList
+              : ["Model output was truncated before finishing all files. Increase `max_tokens` in `config.yaml` or switch to a larger-output model."]
+            )
+              .map((w) => `<li>${escapeHtml(w)}</li>`)
+              .join("")}</ul>
+          </div>`
+        : "";
+
+    const tokMetricHtml =
+      iter.code_prompt_tokens || iter.code_completion_tokens
+        ? `<span>Tokens: <strong>${Number(iter.code_prompt_tokens || 0).toLocaleString()} in / ${Number(iter.code_completion_tokens || 0).toLocaleString()} out</strong>${
+            iter.code_finish_reason && !["stop", "end_turn"].includes(String(iter.code_finish_reason).toLowerCase())
+              ? ` (${escapeHtml(iter.code_finish_reason)})`
+              : ""
+          }</span>`
+        : "";
+
     const stagePill = (name, ok) =>
       `<span class="pill ${ok ? "pill-ok" : "pill-fail"}">${name}: ${ok ? "PASS" : "FAIL"}</span>`;
 
@@ -667,16 +1021,33 @@ function renderActiveRun(run) {
           .join("")}</ul></details>`
       : "";
 
+    const fbText = iter.feedback_sent || "";
+    const fbIsRaw = isBaseline || iter.feedback_mode === "raw_test_output";
+    const fbLabel = fbIsRaw
+      ? `View Exact Feedback Sent to Code Agent for Iteration ${iter.iteration + 1} (Raw Pytest Output Only — No Report / No Refinement)`
+      : `View Exact Feedback Sent to Code Agent for Iteration ${iter.iteration + 1} (Refinement Agent Repair Prompt)`;
+    const feedbackHtml = fbText
+      ? `<details class="advanced-box feedback-audit-box ${fbIsRaw ? "raw-only" : ""}">
+          <summary>${fbLabel}</summary>
+          <pre class="code-preview">${escapeHtml(fbText)}</pre>
+        </details>`
+      : "";
+
+    const reportSummaryLabel = isBaseline
+      ? `View Post-Hoc Evaluation Report (Iteration ${String(iter.iteration).padStart(2, "0")} — Measured for Comparison Only, NOT Shown to Code Agent)`
+      : `View Full Verification Report (Iteration ${String(iter.iteration).padStart(2, "0")})`;
+
     card.innerHTML = `
       <div class="iter-header">
         <h4>Iteration ${String(iter.iteration).padStart(2, "0")} ${idx === 0 ? "(Newest)" : ""}</h4>
-        <div class="btn-group">${badge} ${regBadge}</div>
+        <div class="btn-group">${badge} ${tokenLimitBadge} ${regBadge}</div>
       </div>
+      ${tokenWarningHtml}
       <div class="stage-pills">
         ${stagePill("Syntax", iter.syntax_passed)}
-        ${stagePill("Static (Ruff/mypy)", iter.static_passed)}
+        ${stagePill(isBaseline ? "Static (Post-Hoc)" : "Static (Ruff/mypy)", iter.static_passed)}
         ${stagePill(`Tests (${iter.tests_passed}/${iter.tests_total})`, iter.tests_stage_passed)}
-        ${stagePill("Security (Bandit)", iter.security_passed)}
+        ${stagePill(isBaseline ? "Security (Post-Hoc)" : "Security (Bandit)", iter.security_passed)}
       </div>
       <div class="metrics-strip">
         <span>Tests: <strong>${iter.tests_passed}/${iter.tests_total}</strong></span>
@@ -684,13 +1055,15 @@ function renderActiveRun(run) {
         <span>Findings: <strong>${iter.findings_count}</strong> (static: ${iter.static_findings_count ?? 0}, sec: ${iter.security_findings_count ?? 0})</span>
         <span>Progress: <strong>${Number(iter.progress_score || 0).toFixed(3)}</strong></span>
         <span>Files: <strong>${(iter.files_written || []).length}</strong></span>
+        ${tokMetricHtml}
       </div>
       <div class="github-link-row">
         ${renderGithubLinksHtml(iter)}
       </div>
       ${suspectsHtml}
+      ${feedbackHtml}
       <details class="advanced-box">
-        <summary>View Full Verification Report (Iteration ${String(iter.iteration).padStart(2, "0")})</summary>
+        <summary>${reportSummaryLabel}</summary>
         <pre class="code-preview">${escapeHtml(iter.report_markdown || "(Report not loaded)")}</pre>
       </details>
     `;
@@ -818,6 +1191,23 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("btnToRun").addEventListener("click", async () => {
     if (await saveTaskToBackend()) switchTab("run");
   });
+
+  $("runConditionSelect").addEventListener("change", updateConditionInfo);
+  updateConditionInfo();
+
+  $("btnToggleCompare").addEventListener("click", async () => {
+    const card = $("compareRunsCard");
+    const opening = card.classList.contains("hidden");
+    card.classList.toggle("hidden", !opening);
+    if (opening) {
+      await refreshRunsList();
+      if ($("compareRunA").value && $("compareRunB").value) {
+        await compareSelectedRuns();
+      }
+    }
+  });
+  $("btnCloseCompare").addEventListener("click", () => $("compareRunsCard").classList.add("hidden"));
+  $("btnRunCompare").addEventListener("click", compareSelectedRuns);
 
   $("btnStartRun").addEventListener("click", startNewRun);
   $("btnRefreshRuns").addEventListener("click", refreshRunsList);

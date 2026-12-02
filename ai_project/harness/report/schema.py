@@ -178,6 +178,11 @@ class IterationRecord(BaseModel):
     report_json_path: str = ""
     report_md_path: str = ""
     feedback_path: str = ""
+    token_limit_hit: bool = False
+    token_limit_warnings: list[str] = Field(default_factory=list)
+    code_finish_reason: str = ""
+    code_prompt_tokens: int = 0
+    code_completion_tokens: int = 0
 
 
 class RunSummary(BaseModel):
@@ -201,6 +206,11 @@ class RunSummary(BaseModel):
     final_static_findings_count: int = 0
     final_security_findings_count: int = 0
     total_regressions: int = 0
+    token_limit_failures: int = 0
+    error_kind: str = ""
+    error_title: str = ""
+    error_advice: str = ""
+    error_message: str = ""
     git_branch: str = ""
     git_remote_url: str = ""
     workspace_dir: str = ""

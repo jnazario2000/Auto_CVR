@@ -201,7 +201,8 @@ def build_feedback_for_condition(
     refinement_agent: RefinementAgent | None,
     report_config: ReportConfig,
     seed: int | None = None,
-    max_raw_chars: int = 12000,
+    max_raw_chars: int = 20000,
+    warnings_out: list[str] | None = None,
 ) -> str:
     """Produce the exact feedback prompt passed to `code_agent.py` for the next iteration.
 
@@ -217,10 +218,12 @@ def build_feedback_for_condition(
         syntax_stage = verification.stage_by_name("syntax")
         tests_stage = verification.stage_by_name("tests")
 
-        parts: list[str] = [
+        header = (
             f"Iteration {report.iteration} did not pass all tests. "
-            "Below is the raw execution output; fix the failures and output updated files."
-        ]
+            "Below is the raw test execution output (no verification report or refinement "
+            "guidance); inspect what failed and output updated files."
+        )
+        parts: list[str] = [header]
         if syntax_stage and not syntax_stage.passed:
             raw_syntax = (syntax_stage.stdout + "\n" + syntax_stage.stderr).strip()
             parts.append("=== RAW SYNTAX / BUILD OUTPUT ===\n" + raw_syntax)
@@ -232,7 +235,16 @@ def build_feedback_for_condition(
             parts.append("=== RAW EXECUTION OUTPUT ===\n" + verification.raw_combined_output)
 
         raw_text = "\n\n".join(parts)
-        return raw_text[-max_raw_chars:]
+        if len(raw_text) <= max_raw_chars:
+            return raw_text
+        # Preserve top header + test pass/fail listing and keep the tail failure tracebacks
+        head_len = min(4000, max_raw_chars // 3)
+        tail_len = max(500, max_raw_chars - head_len - 64)
+        return (
+            raw_text[:head_len].rstrip()
+            + "\n\n... [middle of raw output truncated to fit budget] ...\n\n"
+            + raw_text[-tail_len:].lstrip()
+        )
 
     # ----------------------------------------------------------------------
     # VERIFICATION-GUIDED MODE (`structured_report` or `structured_no_graph`):
@@ -250,4 +262,6 @@ def build_feedback_for_condition(
         max_findings=report_config.max_findings_in_prompt,
         include_graph=condition.use_knowledge_graph,
     )
+    if warnings_out is not None and refined.token_warnings:
+        warnings_out.extend(refined.token_warnings)
     return refined.repair_prompt

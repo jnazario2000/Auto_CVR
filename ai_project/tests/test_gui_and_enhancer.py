@@ -520,3 +520,257 @@ def test_gui_stop_run_aborts_active_generation_immediately(tmp_path: Path):
     assert run_state["error"] is None
     assert run_state["summary"]["stop_reason"] == "stopped_by_user"
     assert len(run_state["iterations"]) == 0  # Aborted before writing/verifying/committing!
+
+
+def test_gui_baseline_raw_run_exposes_raw_feedback_and_compare_endpoint(tmp_path: Path):
+    cfg = HarnessConfig()
+    cfg.project_root = tmp_path
+    cfg.paths.tasks_dir = str(tmp_path / "tasks")
+    cfg.paths.prompts_dir = str(PROJECT_ROOT / "harness" / "prompts")
+    cfg.paths.results_dir = str(tmp_path / "results")
+    cfg.paths.workspaces_dir = str(tmp_path / "results" / "workspaces")
+    cfg.llm.code_agent = ModelConfig(provider="mock", model="mock-coder")
+    cfg.llm.refinement_agent = ModelConfig(provider="mock", model="mock-refiner")
+    cfg.git.enabled = True
+    cfg.git.push_to_remote = False
+
+    class CompareFakeSandbox(DockerSandbox):
+        def check_available(self) -> tuple[bool, str]:
+            return True, "Ready"
+
+        def run(
+            self,
+            workspace_dir: Path,
+            command: list[str],
+            *,
+            extra_files=None,
+            collect_artifacts=None,
+            timeout_sec=None,
+            env=None,
+        ) -> SandboxResult:
+            text = (workspace_dir / "app.py").read_text(encoding="utf-8") if (workspace_dir / "app.py").exists() else ""
+            func_ok = "FUNC_OK" in text
+            static_ok = "STATIC_OK" in text
+            cmd_str = " ".join(command)
+
+            if "py_compile" in cmd_str:
+                return SandboxResult(command=command, exit_code=0, stdout=json.dumps({"files_checked": 1, "findings": []}), stderr="", timed_out=False, duration_sec=0.01)
+            if command[0] == "ruff":
+                findings = [] if static_ok else [{"code": "F401", "message": "unused import os", "filename": "/app/app.py", "location": {"row": 1, "column": 8}}]
+                return SandboxResult(command=command, exit_code=0 if static_ok else 1, stdout=json.dumps(findings), stderr="", timed_out=False, duration_sec=0.01)
+            if command[0] == "mypy":
+                return SandboxResult(command=command, exit_code=0, stdout="", stderr="", timed_out=False, duration_sec=0.01)
+            if command[0] == "bandit":
+                return SandboxResult(command=command, exit_code=0, stdout=json.dumps({"results": []}), stderr="", timed_out=False, duration_sec=0.01)
+
+            pytest_report = {
+                "tests": [
+                    {
+                        "nodeid": "tests/test_app.py::test_feature",
+                        "outcome": "passed" if func_ok else "failed",
+                        "call": {
+                            "duration": 0.01,
+                            "longrepr": "" if func_ok else "AssertionError: expected ok",
+                            "crash": {} if func_ok else {"path": "/app/app.py", "lineno": 2, "message": "AssertionError: expected ok"},
+                        },
+                    }
+                ]
+            }
+            return SandboxResult(
+                command=command,
+                exit_code=0 if func_ok else 1,
+                stdout="tests/test_app.py::test_feature PASSED" if func_ok else "tests/test_app.py::test_feature FAILED\nAssertionError: expected ok",
+                stderr="",
+                timed_out=False,
+                duration_sec=0.02,
+                artifacts={
+                    "/artifacts/pytest_report.json": json.dumps(pytest_report).encode("utf-8"),
+                    "/artifacts/coverage.json": json.dumps({"totals": {"percent_covered": 100.0 if func_ok else 50.0}}).encode("utf-8"),
+                    "/artifacts/test_coverage_map.json": json.dumps({"tests/test_app.py::test_feature": {"app.py": [1, 2]}}).encode("utf-8"),
+                },
+            )
+
+    refine_calls = 0
+
+    def code_mock(messages: list[LLMMessage], meta: dict) -> str:
+        user_msg = messages[-1].content
+        if not meta.get("has_feedback"):
+            return "<<<FILE: app.py>>>\nimport os\ndef greet():\n    return 'bad'\n<<<END_FILE>>>\n"
+        if "FIX_STATIC_TOO" in user_msg:
+            return "<<<FILE: app.py>>>\n# FUNC_OK STATIC_OK\ndef greet():\n    return 'ok'\n<<<END_FILE>>>\n"
+        # Baseline mode only sees raw pytest output and fixes functional test only
+        return "<<<FILE: app.py>>>\n# FUNC_OK\nimport os\ndef greet():\n    return 'ok'\n<<<END_FILE>>>\n"
+
+    def refine_mock(messages: list[LLMMessage], meta: dict) -> str:
+        nonlocal refine_calls
+        refine_calls += 1
+        return "FIX_STATIC_TOO: fix greet() and remove unused import os."
+
+    app = create_app(
+        config_override=cfg,
+        sandbox_factory=lambda c: CompareFakeSandbox(c.sandbox),
+        code_mock_handler=code_mock,
+        refinement_mock_handler=refine_mock,
+    )
+    app.config.update(TESTING=True)
+    client = app.test_client()
+
+    client.post(
+        "/api/tasks",
+        json={
+            "task_id": "task_cmp_demo",
+            "name": "Compare Demo",
+            "entrypoint": "app.py",
+            "requirements": "Implement greet().",
+            "tests": {"tests/test_app.py": "def test_feature(): assert True\n"},
+        },
+    )
+
+    def _run_to_done(cond: str) -> dict:
+        r = client.post(
+            "/api/runs",
+            json={
+                "task_id": "task_cmp_demo",
+                "condition": cond,
+                "budget": 3,
+                "seed": 42,
+                "pause_between_iterations": False,
+                "push_to_github": False,
+            },
+        )
+        assert r.status_code == 201
+        rid = r.get_json()["run"]["run_id"]
+        deadline = time.time() + 10.0
+        snap = None
+        while time.time() < deadline:
+            snap = client.get(f"/api/runs/{rid}").get_json()["run"]
+            if snap["status"] == "completed":
+                break
+            time.sleep(0.05)
+        assert snap is not None and snap["status"] == "completed"
+        return snap
+
+    with_run = _run_to_done("structured_report")
+    refine_after_with = refine_calls
+    baseline_run = _run_to_done("baseline_raw")
+
+    # Refinement agent was called for structured_report, NEVER for baseline_raw
+    assert refine_after_with == 1
+    assert refine_calls == 1
+
+    # Baseline iteration 1 recorded raw pytest output ONLY (no Ruff/refinement leaked)
+    base_fb = baseline_run["iterations"][0]["feedback_sent"]
+    assert "RAW PYTEST STDOUT" in base_fb
+    assert "F401" not in base_fb
+    assert "FIX_STATIC_TOO" not in base_fb
+    assert baseline_run["iterations"][0]["feedback_mode"] == "raw_test_output"
+
+    # /api/runs/compare returns standardized side-by-side metrics and deltas
+    cmp_resp = client.get(
+        f"/api/runs/compare?run_a={with_run['run_id']}&run_b={baseline_run['run_id']}"
+    )
+    assert cmp_resp.status_code == 200
+    cmp_data = cmp_resp.get_json()
+    assert cmp_data["ok"] is True
+    assert cmp_data["run_a"]["succeeded"] is True
+    assert cmp_data["run_b"]["functional_succeeded"] is True
+    assert cmp_data["run_b"]["succeeded"] is False
+    assert cmp_data["deltas"]["succeeded"] == 1
+    assert cmp_data["deltas"]["remaining_static_findings"] == -1
+
+
+def test_gui_surfaces_token_limit_warnings_and_quota_exhausted_errors(tmp_path: Path):
+    import httpx
+
+    cfg = HarnessConfig()
+    cfg.project_root = tmp_path
+    cfg.paths.tasks_dir = str(tmp_path / "tasks")
+    cfg.paths.prompts_dir = str(PROJECT_ROOT / "harness" / "prompts")
+    cfg.paths.results_dir = str(tmp_path / "results")
+    cfg.paths.workspaces_dir = str(tmp_path / "results" / "workspaces")
+    cfg.llm.code_agent = ModelConfig(provider="mock", model="mock-coder", max_retries=0)
+    cfg.llm.refinement_agent = ModelConfig(provider="mock", model="mock-refiner", max_retries=0)
+    cfg.git.enabled = True
+    cfg.git.push_to_remote = False
+
+    call_n = 0
+
+    def code_mock_trunc_then_429(messages: list[LLMMessage], meta: dict) -> str:
+        nonlocal call_n
+        call_n += 1
+        if call_n == 1:
+            # Iteration 1: valid app.py PLUS an unclosed second file block (output token truncation)
+            return (
+                "<<<FILE: app.py>>>\n"
+                "def greet():\n"
+                "    return 'bad'\n"
+                "<<<END_FILE>>>\n"
+                "<<<FILE: helper.py>>>\n"
+                "def cut_off():\n"
+            )
+        # Iteration 2: provider rejects with 429 quota exhausted
+        req = httpx.Request("POST", "https://example.invalid/v1/chat")
+        resp = httpx.Response(429, request=req, text='{"error":"RESOURCE_EXHAUSTED: daily token quota exceeded"}')
+        raise httpx.HTTPStatusError("429 Too Many Requests", request=req, response=resp)
+
+    def refine_mock(messages: list[LLMMessage], meta: dict) -> str:
+        return "Fix greet() in app.py."
+
+    app = create_app(
+        config_override=cfg,
+        sandbox_factory=lambda c: GuiFakeSandbox(c.sandbox),
+        code_mock_handler=code_mock_trunc_then_429,
+        refinement_mock_handler=refine_mock,
+    )
+    app.config.update(TESTING=True)
+    client = app.test_client()
+
+    client.post(
+        "/api/tasks",
+        json={
+            "task_id": "task_tok_demo",
+            "name": "Token Demo",
+            "entrypoint": "app.py",
+            "requirements": "Implement greet().",
+            "tests": {"tests/test_app.py": "def test_feature(): assert True\n"},
+        },
+    )
+
+    r = client.post(
+        "/api/runs",
+        json={
+            "task_id": "task_tok_demo",
+            "condition": "structured_report",
+            "budget": 3,
+            "seed": 42,
+            "pause_between_iterations": False,
+            "push_to_github": False,
+        },
+    )
+    assert r.status_code == 201
+    rid = r.get_json()["run"]["run_id"]
+
+    deadline = time.time() + 10.0
+    snap = None
+    while time.time() < deadline:
+        snap = client.get(f"/api/runs/{rid}").get_json()["run"]
+        if snap["status"] == "failed":
+            break
+        time.sleep(0.05)
+
+    assert snap is not None
+    assert snap["status"] == "failed"
+    assert snap["error_kind"] == "quota_exhausted"
+    assert "Quota Exhausted" in snap["error_title"]
+    assert "config.yaml" in snap["error_advice"]
+    assert len(snap["iterations"]) == 1
+    assert snap["iterations"][0]["token_limit_hit"] is True
+    assert len(snap["iterations"][0]["token_limit_warnings"]) >= 1
+
+    # Verify historical reload from summary.json preserves the token-limit alert metadata
+    hist = app.extensions["run_manager"]._load_historical_run(rid)
+    assert hist is not None
+    assert hist["status"] == "failed"
+    assert hist["error_kind"] == "quota_exhausted"
+    assert "Quota Exhausted" in hist["error_title"]
+    assert hist["iterations"][0]["token_limit_hit"] is True
