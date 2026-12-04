@@ -1,4 +1,4 @@
-# Automatic Code Generation & Deterministic Verification Harness
+# Automatic Code-Verify-Refine: Code Generation With Deterministic Verification Harness
 
 A Docker-containerized two-agent code generation, deterministic verification, and iterative refinement harness with an interactive Web GUI, AST + per-test coverage knowledge graph, multi-hop fault localization, structured iteration reports, side-by-side baseline comparison, and automatic Git/GitHub snapshotting.
 
