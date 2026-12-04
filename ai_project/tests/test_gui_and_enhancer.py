@@ -774,3 +774,72 @@ def test_gui_surfaces_token_limit_warnings_and_quota_exhausted_errors(tmp_path: 
     assert hist["error_kind"] == "quota_exhausted"
     assert "Quota Exhausted" in hist["error_title"]
     assert hist["iterations"][0]["token_limit_hit"] is True
+
+
+def test_gui_push_to_github_option_and_live_toggle(tmp_path: Path):
+    app, _ = _build_test_gui_app(tmp_path)
+    client = app.test_client()
+
+    client.post(
+        "/api/tasks",
+        json={
+            "task_id": "task_nopush_demo",
+            "name": "No Push Demo",
+            "entrypoint": "app.py",
+            "requirements": "Implement greet().",
+            "tests": {"tests/test_app.py": "def test_feature(): assert True\n"},
+        },
+    )
+
+    # Start paused with push_to_github=False -> Iteration 1 must stay local-only
+    r = client.post(
+        "/api/runs",
+        json={
+            "task_id": "task_nopush_demo",
+            "condition": "structured_report",
+            "budget": 2,
+            "seed": 42,
+            "pause_between_iterations": True,
+            "push_to_github": False,
+        },
+    )
+    assert r.status_code == 201
+    rid = r.get_json()["run"]["run_id"]
+    assert r.get_json()["run"]["push_to_github"] is False
+
+    deadline = time.time() + 10.0
+    snap = None
+    while time.time() < deadline:
+        snap = client.get(f"/api/runs/{rid}").get_json()["run"]
+        if snap["status"] == "waiting_for_user":
+            break
+        time.sleep(0.05)
+
+    assert snap is not None
+    assert snap["status"] == "waiting_for_user"
+    assert snap["iterations"][0]["pushed_to_github"] is False
+    assert "Local commit only" in snap["iterations"][0]["push_message"]
+
+    # Toggle push_to_github live via /settings API (both True and back to False)
+    s_on = client.post(f"/api/runs/{rid}/settings", json={"push_to_github": True})
+    assert s_on.status_code == 200
+    assert s_on.get_json()["run"]["push_to_github"] is True
+
+    s_off = client.post(f"/api/runs/{rid}/settings", json={"push_to_github": False})
+    assert s_off.status_code == 200
+    assert s_off.get_json()["run"]["push_to_github"] is False
+
+    # Resume and confirm Iteration 2 also stays local-only and finishes cleanly
+    cont = client.post(f"/api/runs/{rid}/continue", json={"auto_continue": True})
+    assert cont.status_code == 200
+
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        snap = client.get(f"/api/runs/{rid}").get_json()["run"]
+        if snap["status"] == "completed":
+            break
+        time.sleep(0.05)
+
+    assert snap["status"] == "completed"
+    assert len(snap["iterations"]) == 2
+    assert all(it["pushed_to_github"] is False for it in snap["iterations"])

@@ -1,0 +1,29 @@
+=== TASK_METADATA ===
+task_id: task_05_test
+name: Light Calculator Website
+software_type: web_app_flask
+language: python
+framework: flask
+test_dir: tests
+entrypoint: app.py
+dependencies: Flask==3.0.3, Werkzeug>=3.0.0
+satisfaction_criteria: All functional pytest suites pass with zero syntax, static, or high-severity security issues.
+
+=== HARNESS_INSTRUCTIONS ===
+1. Generate a clean, runnable multi-file Python 3.11+ Flask application (app.py, db.py, templates/, etc.).
+2. Do NOT generate files inside tests/ — the verification harness injects user tests in Docker.
+3. Keep code lint-clean (Ruff + mypy) and secure (parameterized SQL, safe uploads, no debug=True).
+
+=== REQUIREMENTS ===
+This light website needs to house a calculator that a user can use.
+-The user shall be able to do addition, subtraction, division, and subtraction
+-The user shall be able to do operations with integers and numbers with decimals
+-The user shall be able to clear the calculator of all numbers for other operations
+-The user shall be able to use parenthesis and exponents
+
+=== INTERFACE_CONTRACT ===
+(Follow standard entrypoint and test imports.)
+
+=== TEST_MANIFEST ===
+functional_tests:
+  - tests/test_app.py

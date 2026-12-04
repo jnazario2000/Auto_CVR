@@ -85,10 +85,12 @@ class IterationControl:
         *,
         pause_between_iterations: bool = False,
         ignore_plateau: bool = False,
+        push_to_github: bool | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._pause_between_iterations = pause_between_iterations
         self._ignore_plateau = ignore_plateau
+        self._push_to_github = push_to_github
         self._cancelled = False
         self._waiting = False
         self._gate = threading.Event()
@@ -104,6 +106,16 @@ class IterationControl:
     def ignore_plateau(self) -> bool:
         with self._lock:
             return self._ignore_plateau
+
+    @property
+    def push_to_github(self) -> bool | None:
+        with self._lock:
+            return self._push_to_github
+
+    def set_push_to_github(self, enabled: bool) -> None:
+        """Toggle per-iteration GitHub uploading live while a run is active."""
+        with self._lock:
+            self._push_to_github = bool(enabled)
 
     def set_pause_between_iterations(self, enabled: bool) -> None:
         """Toggle pause behavior live (disabling pause while waiting resumes immediately)."""
@@ -510,16 +522,29 @@ class LoopController:
                     f"findings={len(report.ranked_findings)} | "
                     f"progress={report.progress_score:.3f}"
                 )
+                should_push_iter = (
+                    iteration_control.push_to_github
+                    if (iteration_control is not None and iteration_control.push_to_github is not None)
+                    else (
+                        push_override
+                        if push_override is not None
+                        else self.config.git.push_to_remote
+                    )
+                )
                 _emit(
                     "phase_update",
                     iteration=iteration,
                     phase="committing_git",
-                    message=f"Iteration {iteration}: Committing snapshot & report to Git and pushing to GitHub...",
+                    message=(
+                        f"Iteration {iteration}: Committing snapshot & report to Git and pushing to GitHub..."
+                        if should_push_iter
+                        else f"Iteration {iteration}: Saving snapshot & report locally to Git (GitHub upload off)..."
+                    ),
                 )
                 commit_res = workspace.commit_iteration(
                     iteration,
                     commit_summary,
-                    push=push_override,
+                    push=should_push_iter,
                 )
                 gh_links = build_github_links(
                     self.config.git.remote_url,
@@ -643,8 +668,13 @@ class LoopController:
                             f"or Stop Here to finish."
                             if plateau_triggered
                             else (
-                                f"Paused after Iteration {iteration}. Inspect the latest version "
-                                f"and report on GitHub, then click Continue to prompt the agent for Iteration {iteration + 1}."
+                                f"Paused after Iteration {iteration}. "
+                                + (
+                                    "Inspect the latest version and report on GitHub, "
+                                    if commit_res.pushed
+                                    else "Inspect the latest local files and report, "
+                                )
+                                + f"then click Continue to prompt the agent for Iteration {iteration + 1}."
                             )
                         )
                         _emit(

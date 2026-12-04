@@ -154,7 +154,10 @@ class RunManager:
             f"gui_{task.task_id}_{condition}_s{run_seed}_"
             f"{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         )
-        control = IterationControl(pause_between_iterations=pause_between_iterations)
+        control = IterationControl(
+            pause_between_iterations=pause_between_iterations,
+            push_to_github=cfg.git.push_to_remote,
+        )
         active = ActiveRun(
             run_id=run_id,
             task_id=task.task_id,
@@ -510,12 +513,27 @@ class RunManager:
         active.control.cancel()
         return snapshot
 
-    def set_pause_setting(self, run_id: str, *, pause: bool) -> dict[str, Any]:
+    def update_settings(
+        self,
+        run_id: str,
+        *,
+        pause: bool | None = None,
+        push_to_github: bool | None = None,
+    ) -> dict[str, Any]:
         active = self.get_active(run_id)
         if active is None:
             raise KeyError(f"Active run '{run_id}' not found.")
-        active.control.set_pause_between_iterations(pause)
-        return active.to_dict()
+        with active._event_cv:
+            if pause is not None:
+                active.control.set_pause_between_iterations(bool(pause))
+            if push_to_github is not None:
+                active.push_to_github = bool(push_to_github)
+                active.control.set_push_to_github(bool(push_to_github))
+            active._event_cv.notify_all()
+            return active.to_dict()
+
+    def set_pause_setting(self, run_id: str, *, pause: bool) -> dict[str, Any]:
+        return self.update_settings(run_id, pause=pause)
 
     def get_iteration_report(self, run_id: str, iteration: int) -> dict[str, Any] | None:
         run_data = self.get_run(run_id)

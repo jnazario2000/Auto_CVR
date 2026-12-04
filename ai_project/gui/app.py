@@ -744,11 +744,22 @@ def create_app(
     @app.post("/api/runs/<run_id>/settings")
     def api_update_run_settings(run_id: str):
         data = request.get_json(force=True, silent=True) or {}
-        if "pause_between_iterations" not in data:
-            return jsonify({"error": "pause_between_iterations boolean required"}), 400
+        has_pause = "pause_between_iterations" in data
+        has_push = "push_to_github" in data
+        if not has_pause and not has_push:
+            return (
+                jsonify(
+                    {
+                        "error": "At least one of pause_between_iterations or push_to_github is required"
+                    }
+                ),
+                400,
+            )
         try:
-            updated = run_manager.set_pause_setting(
-                run_id, pause=bool(data["pause_between_iterations"])
+            updated = run_manager.update_settings(
+                run_id,
+                pause=bool(data["pause_between_iterations"]) if has_pause else None,
+                push_to_github=bool(data["push_to_github"]) if has_push else None,
             )
         except KeyError as exc:
             return jsonify({"error": str(exc)}), 404

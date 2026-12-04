@@ -166,6 +166,8 @@ class WorkspaceManager:
                 raise RuntimeError(
                     f"Failed to push iteration {iteration} to {self.git_config.remote_url}: {push_msg}"
                 )
+        elif not should_push:
+            push_msg = "Local commit only (GitHub upload off)"
 
         return CommitResult(
             iteration=iteration,

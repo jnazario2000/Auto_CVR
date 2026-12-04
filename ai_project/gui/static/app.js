@@ -119,7 +119,9 @@ async function loadHealth() {
       $("runBudget").value = data.defaults.iteration_budget || 7;
       $("runSeed").value = data.defaults.seed ?? 42;
       $("chkPauseBetween").checked = !!data.defaults.pause_between_iterations;
-      $("chkPushGithub").checked = !!data.defaults.push_to_github;
+      const savedPush = localStorage.getItem("autocvr.push_to_github");
+      $("chkPushGithub").checked =
+        savedPush !== null ? savedPush === "true" : !!data.defaults.push_to_github;
       $("chkIgnoreStaticWarnings").checked = data.defaults.ignore_static_warnings !== false;
     }
   } catch (err) {
@@ -808,7 +810,7 @@ function renderGithubLinksHtml(iter) {
       ${branchUrl ? `<a class="btn btn-sm btn-secondary" href="${escapeHtml(branchUrl)}" target="_blank" rel="noopener">Branch &#8599;</a>` : ""}
     `;
   }
-  const msg = iter.push_message || "Committed locally (GitHub push not enabled or token not configured).";
+  const msg = iter.push_message || "Local commit only (GitHub upload off).";
   return `<span class="pill pill-muted">${escapeHtml(msg)}</span>`;
 }
 
@@ -843,13 +845,18 @@ function renderActiveRun(run) {
     }
   }
 
+  const anyIterPushed = (run.iterations || []).some(
+    (it) => it.pushed_to_github || (it.github_links && it.github_links.tree_url)
+  );
+  const uploadEnabled = !!run.push_to_github;
+
   $("runHeaderTitle").textContent = `${run.task_id} — ${run.condition} (Iteration ${run.current_iteration}/${run.budget})`;
   $("runMetaLine").innerHTML =
     `Run ID: <code>${escapeHtml(run.run_id)}</code>` +
     (run.git_branch ? ` • Branch: <code>${escapeHtml(run.git_branch)}</code>` : "") +
-    (run.github_repo_url
+    (run.github_repo_url && (uploadEnabled || anyIterPushed)
       ? ` • <a href="${escapeHtml(run.github_repo_url)}" target="_blank" rel="noopener" style="color:#93c5fd">GitHub Repo &#8599;</a>`
-      : "");
+      : ` • <span style="color:var(--muted)">Local Git only (GitHub upload off)</span>`);
 
   $("livePauseToggle").checked = !!run.pause_between_iterations;
   const isStopping = run.status === "stopping";
@@ -859,17 +866,22 @@ function renderActiveRun(run) {
     run.status === "starting" ||
     isStopping;
   $("livePauseToggle").disabled = !isLive || isStopping;
+  if ($("livePushGithubToggle")) {
+    $("livePushGithubToggle").checked = uploadEnabled;
+    $("livePushGithubToggle").disabled = !isLive || isStopping;
+  }
   $("btnStopRun").classList.toggle("hidden", !isLive);
   $("btnStopRun").disabled = isStopping;
   $("btnStopRun").textContent = isStopping ? "Stopping..." : "Stop Run";
 
-  // Highlight current phase pill & adapt step labels for baseline_raw
+  // Highlight current phase pill & adapt step labels for baseline_raw & GitHub upload toggle
+  const gitStepLabel = uploadEnabled ? "4. GitHub Push" : "4. Local Git Save";
   const phaseLabels = isBaseline
     ? {
         generating_code: "1. Code Agent",
         verifying: "2. Pytest (+Post-Hoc Eval)",
         building_graph: "3. Knowledge Graph (Off)",
-        committing_git: "4. GitHub Push",
+        committing_git: gitStepLabel,
         refining_prompt: "5. Raw Test Feedback",
       }
     : {
@@ -879,7 +891,7 @@ function renderActiveRun(run) {
           run.condition === "structured_no_graph"
             ? "3. Knowledge Graph (Off)"
             : "3. Knowledge Graph",
-        committing_git: "4. GitHub Push",
+        committing_git: gitStepLabel,
         refining_prompt: "5. Refine / Review",
       };
   document.querySelectorAll("#phaseTrack .phase-step").forEach((el) => {
@@ -1223,10 +1235,23 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   $("btnPauseStop").addEventListener("click", () => sendRunAction("stop"));
   $("btnStopRun").addEventListener("click", () => sendRunAction("stop"));
+  $("chkPushGithub").addEventListener("change", (e) => {
+    localStorage.setItem("autocvr.push_to_github", String(e.target.checked));
+  });
   $("livePauseToggle").addEventListener("change", (e) => {
     sendRunAction("settings", { pause_between_iterations: e.target.checked });
     showToast(e.target.checked ? "Will pause after current iteration." : "Auto-continue enabled.");
   });
+  if ($("livePushGithubToggle")) {
+    $("livePushGithubToggle").addEventListener("change", (e) => {
+      sendRunAction("settings", { push_to_github: e.target.checked });
+      showToast(
+        e.target.checked
+          ? "Upcoming iterations will upload to GitHub."
+          : "GitHub upload disabled — upcoming iterations will save locally only."
+      );
+    });
+  }
 
   $("btnViewWorkspaceFiles").addEventListener("click", openWorkspaceFilesModal);
   $("btnCloseFilesModal").addEventListener("click", () => $("filesModal").classList.add("hidden"));

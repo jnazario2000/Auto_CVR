@@ -325,10 +325,15 @@
               </label>
             </div>
 
-            <label class="checkbox-row compact-top">
-              <input type="checkbox" id="chkPushGithub" checked />
-              <span>Commit &amp; push every iteration + report to GitHub</span>
-            </label>
+            <div class="toggle-card compact-top">
+              <label class="switch-row">
+                <input type="checkbox" id="chkPushGithub" checked />
+                <span>
+                  <strong>Upload each iteration to GitHub</strong>
+                  <small>Pushes every iteration's code &amp; report to GitHub for clickable links. Uncheck to keep commits local only (ideal for fast experiments without uploads).</small>
+                </span>
+              </label>
+            </div>
 
             <label class="checkbox-row compact-top">
               <input type="checkbox" id="chkIgnoreStaticWarnings" checked />
@@ -397,6 +402,10 @@
                   <label class="live-toggle" title="You can toggle pause mode even while a run is active">
                     <input type="checkbox" id="livePauseToggle" />
                     <span>Pause between iterations</span>
+                  </label>
+                  <label class="live-toggle" title="Toggle whether upcoming iterations upload to GitHub or save locally only">
+                    <input type="checkbox" id="livePushGithubToggle" />
+                    <span>Upload to GitHub</span>
                   </label>
                   <button class="btn btn-sm btn-secondary" id="btnViewWorkspaceFiles" type="button">Inspect Local Files</button>
                   <button class="btn btn-sm btn-danger hidden" id="btnStopRun" type="button">Stop Run</button>
